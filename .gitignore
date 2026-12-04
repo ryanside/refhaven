@@ -1,18 +1,8 @@
-node_modules
+/target
 .DS_Store
-dist
-.output
-.nitro
-.tanstack
-.turbo
-*.tsbuildinfo
-
-# Env files hold deployment names and secrets. Never commit them.
-.env*
-*.local
-
-# Local working notes
 .audit
-
-# Throwaway drive scripts for the verify-refhaven skill
-apps/web/checks/scratch
+*.db
+*.db-wal
+*.db-shm
+node_modules
+.turbo
