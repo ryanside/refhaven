@@ -211,8 +211,18 @@ impl AppState {
 
     /// The decoded image an image item shows, if its ref is known.
     pub fn image_for(&self, ref_id: RefId) -> Option<&Image> {
-        let record = self.refs.get(&ref_id)?;
-        self.decoded.get(&record.blob.hash)
+        self.blob_for(ref_id).map(|(_, image)| image)
+    }
+
+    /// The blob an image item shows and its decode, if its ref is known.
+    pub(crate) fn blob_for(&self, ref_id: RefId) -> Option<(BlobHash, &Image)> {
+        let hash = self.refs.get(&ref_id)?.blob.hash;
+        Some((hash, self.decoded.get(&hash)?))
+    }
+
+    /// Whether the board shows an image of this blob.
+    pub(crate) fn shows(&self, hash: &BlobHash) -> bool {
+        self.decoded.contains_key(hash)
     }
 
     pub fn decoded_images(&self) -> impl Iterator<Item = &Image> {

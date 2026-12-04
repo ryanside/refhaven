@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::OnceLock;
 
-use refhaven_app::{AppState, DEFAULT_VIEWPORT, ReleaseShortcut, WindowMode};
+use refhaven_app::{AppState, DEFAULT_VIEWPORT, QuadCompositor, ReleaseShortcut, WindowMode};
 use refhaven_core::Library;
 use rune::{App, AppHandle, AppSpec, Chrome, CloseResponse, QuitResponse, Shortcut, WindowOptions};
 
@@ -74,7 +74,7 @@ fn main() -> ExitCode {
         on_key: Some(refhaven_app::on_key),
         ..AppSpec::new("Refhaven", DEFAULT_VIEWPORT, init, refhaven_app::view)
     };
-    let app = App::new(spec);
+    let app = App::new(spec).compositor(QuadCompositor::default());
     let handle = app.handle();
     let mut wants_release_shortcut = overlay;
     let app = app

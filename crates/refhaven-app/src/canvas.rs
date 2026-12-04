@@ -12,10 +12,11 @@ use refhaven_scene::{
 };
 use rune::{
     Color, Cursor, Drag, El, FileDialogOptions, Image, Key, KeyEvent, MagnifyEvent, Mods, Phase,
-    PointerEvent, SurfaceFit, TextStyle, Tx, WheelEvent, el, text, text_input,
+    PointerEvent, TextStyle, Tx, WheelEvent, el, text, text_input,
 };
 
 use crate::app::AppState;
+use crate::quad_pass::{CULL_MARGIN_PX, Layer, layers, slot};
 use crate::theme;
 
 /// The canvas element, which is also the window's root.
@@ -23,8 +24,6 @@ pub const CANVAS: &str = "canvas";
 /// The text field of the note being edited.
 pub const NOTE_EDITOR: &str = "note-editor";
 
-/// How far past the window's edges items still mount, so a pan doesn't reveal empty space.
-const CULL_MARGIN_PX: f32 = 96.0;
 /// A note's text size and inset at the size notes are made, in world units.
 const NOTE_FONT: f64 = 15.0;
 const NOTE_INSET: f64 = 14.0;
@@ -64,8 +63,12 @@ pub fn canvas(s: &AppState) -> El {
     if s.ui.space_held {
         root = root.cursor(Cursor::Grab);
     }
-    for item in scene.visible_items(CULL_MARGIN_PX) {
-        root = root.child(item_el(s, item, camera));
+    let visible = scene.visible_items(CULL_MARGIN_PX);
+    for (index, layer) in layers(s, &visible).into_iter().enumerate() {
+        root = root.child(match layer {
+            Layer::Images(run) => slot(index, run),
+            Layer::Element(item) => item_el(s, item, camera),
+        });
     }
     for frame in group_frames(s, camera) {
         root = root.child(frame);
@@ -87,16 +90,7 @@ fn item_el(s: &AppState, item: &CanvasItem, camera: Camera) -> El {
         .size(w, h)
         .rotate(item.rotation.0 as f32);
     match &item.kind {
-        CanvasItemKind::Image {
-            ref_id, opacity, ..
-        } => {
-            let shown = image_el(base, s.image_for(*ref_id), w, h);
-            if *opacity < 1.0 {
-                shown.opacity(*opacity)
-            } else {
-                shown
-            }
-        }
+        CanvasItemKind::Image { ref_id, .. } => placeholder(base, s.image_for(*ref_id), w, h),
         CanvasItemKind::Note { text, color } => {
             let editing = s.ui.editing_note == Some(item.id);
             note_el(s, base, item, text, *color, camera.zoom, editing)
@@ -105,13 +99,11 @@ fn item_el(s: &AppState, item: &CanvasItem, camera: Camera) -> El {
     }
 }
 
-fn image_el(base: El, image: Option<&Image>, w: f32, h: f32) -> El {
+/// The card that stands in for an image with no pixels to show. The quad pass draws the rest.
+fn placeholder(base: El, image: Option<&Image>, w: f32, h: f32) -> El {
     let label = match image {
-        Some(image) if image.is_ready() => match image.error() {
-            None => return base.pixels_fit(image.pixels(), SurfaceFit::Fit),
-            Some(_) if image.is_not_found() => "Missing image",
-            Some(_) => "Can't decode image",
-        },
+        Some(image) if image.is_not_found() => "Missing image",
+        Some(image) if image.error().is_some() => "Can't decode image",
         _ => "Loading",
     };
     let card = base

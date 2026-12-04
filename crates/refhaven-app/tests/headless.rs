@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use image::{ImageFormat, Rgb, RgbImage};
-use refhaven_app::{AppState, ReleaseShortcut, WindowMode};
+use refhaven_app::{AppState, QuadCompositor, ReleaseShortcut, WindowMode};
 use refhaven_core::{
     Camera, CanvasItem, CanvasItemKind, CanvasOp, CollectionId, Command, CommandOutcome, ItemId,
     Library, MAX_IMAGE_BYTES, NoteColor, Radians, RefId, RefRecord,
@@ -17,6 +17,7 @@ use refhaven_scene::{
     FrameHandle, PLACED_EDGE, PLACEMENT_GAP, ResizeHandle, ScreenPt, WorldPt, WorldRect, item_aabb,
     screen_to_world, world_to_screen,
 };
+use rune::compose::{Compositor, Frame};
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
 use rune::{Env, Key, KeyEvent, Mods, Runtime, WheelEvent};
 use tempfile::TempDir;
@@ -253,13 +254,31 @@ struct Shot {
 }
 
 impl Shot {
+    /// Draws the frame the way the window does, through the app's compositor.
     fn take(rt: &mut Runtime<AppState>, name: &str) -> Self {
-        let gpu = Gpu::headless();
+        let mut compositor = QuadCompositor::default();
+        let gpu = Gpu::try_with_features(Gpu::instance(), None, compositor.features())
+            .expect("a GPU to draw on");
         let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.attach_text(&mut rt.text.atlas);
         let (width, height) = ((VIEWPORT.0 * SCALE) as u32, (VIEWPORT.1 * SCALE) as u32);
         let target = Offscreen::new(&gpu.device, width, height);
         rt.frame(FRAME);
-        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, rt);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        compositor.render(&mut Frame {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            encoder: &mut encoder,
+            target: &target.view,
+            format: OFFSCREEN_FORMAT,
+            size: (width, height),
+            dt: FRAME,
+            update_ms: 0.0,
+            rt,
+            ui: &mut renderer,
+        });
+        target.copy(&mut encoder);
+        renderer.submit(&gpu.queue, encoder);
         let rgba = target.read(&gpu.device);
         let path = artifacts_dir().join(name);
         write_png(&path, width, height, &rgba).expect("write proof png");

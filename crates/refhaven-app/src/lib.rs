@@ -6,6 +6,7 @@
 mod app;
 mod canvas;
 mod chrome;
+mod quad_pass;
 mod theme;
 
 pub use app::{
@@ -13,6 +14,7 @@ pub use app::{
     Toast, Ui, WindowMode,
 };
 pub use canvas::{CANVAS, NOTE_EDITOR, on_key};
+pub use quad_pass::QuadCompositor;
 
 use rune::{Cx, El, Env, Runtime, Tx, Waker};
 
