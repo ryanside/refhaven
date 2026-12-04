@@ -64,6 +64,7 @@ pub struct BlobInfo {
 }
 
 /// Bytes that passed inspection, paired with the facts read from them.
+#[derive(Clone, Copy)]
 pub(crate) struct Image<'a> {
     bytes: &'a [u8],
     info: BlobInfo,

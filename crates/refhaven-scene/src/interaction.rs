@@ -7,13 +7,16 @@
 use std::collections::BTreeSet;
 
 use crate::camera::{self, MAX_ZOOM, MIN_ZOOM};
+use crate::crop;
 use crate::geom::{Size, WorldRect, add, sub};
 use crate::history::SceneDelta;
 use crate::hit::{self, FrameHandle, HANDLE_RADIUS_PX, ResizeHandle};
 use crate::order;
 use crate::store::{ArrangeMode, Dirty, FlipAxis, SceneStore, Snapshot, VALID_KEYS};
 use crate::transform;
-use crate::types::{CanvasItem, CanvasItemKind, ItemId, NoteColor, Radians, ScreenPt, WorldPt};
+use crate::types::{
+    CanvasItem, CanvasItemKind, ItemId, NormalizedRect, NoteColor, Radians, ScreenPt, WorldPt,
+};
 
 /// How far, in screen pixels, a press travels before it moves, resizes, turns, or draws anything.
 pub const DRAG_THRESHOLD_PX: f32 = 3.0;
@@ -69,6 +72,23 @@ pub enum Interaction {
         id: ItemId,
         before: Option<CanvasItem>,
     },
+    /// Trimming the image `id`. Its frame's handles move its crop's edges, and `drag` is the one
+    /// held down. A press elsewhere on the whole image keeps cropping, and one off it saves the
+    /// crop and then acts as usual. `before` is the image when cropping began, which cancel puts
+    /// back and saving records against as one undo entry.
+    Cropping {
+        id: ItemId,
+        before: CanvasItem,
+        drag: Option<CropDrag>,
+    },
+}
+
+/// A crop handle held down, and the crop when it was pressed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CropDrag {
+    pub press: Press,
+    pub handle: ResizeHandle,
+    pub from: NormalizedRect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +160,12 @@ pub enum Command {
     AddNote(NoteColor),
     /// Saves the note being edited, as Mod+Enter does.
     CommitNote,
+    /// Starts cropping the one image in the selection.
+    EnterCrop,
+    /// Saves the crop being edited as one undo entry.
+    CommitCrop,
+    /// Shows every selected image whole again, each keeping its center.
+    ResetCrop,
     FitAll,
     ActualSize,
 }
@@ -205,10 +231,13 @@ impl SceneStore {
     }
 
     /// Ends the interaction so that an edit can run: a gesture in flight is cancelled, and a
-    /// note being edited is saved. Returns the note's save.
+    /// note or crop being edited is saved. Returns the save.
     pub(crate) fn settle(&mut self) -> SceneDelta {
         match std::mem::take(&mut self.interaction) {
             Interaction::EditingNote { id, before } => self.commit_note(id, before),
+            Interaction::Cropping { id, before, .. } => {
+                self.record(Snapshot::from([(id, Some(before))]), self.selection.clone())
+            }
             other => {
                 self.cancel(other);
                 SceneDelta::default()
@@ -225,6 +254,9 @@ impl SceneStore {
             | Interaction::Resizing { before, .. }
             | Interaction::Rotating { before, .. } => self.restore(before),
             Interaction::EditingNote { id, before } => self.restore(Snapshot::from([(id, before)])),
+            Interaction::Cropping { id, before, .. } => {
+                self.restore(Snapshot::from([(id, Some(before))]));
+            }
         }
     }
 
@@ -249,7 +281,9 @@ impl SceneStore {
                 }
                 SceneDelta::default()
             }
-            Command::CommitNote => self.settle(),
+            Command::CommitNote | Command::CommitCrop => self.settle(),
+            Command::EnterCrop => self.enter_crop(),
+            Command::ResetCrop => self.reset_crop_selected(),
             Command::Delete => self.remove_selected(),
             Command::SelectAll => {
                 let delta = self.settle();
@@ -301,6 +335,23 @@ impl SceneStore {
         delta
     }
 
+    fn enter_crop(&mut self) -> SceneDelta {
+        let delta = self.settle();
+        let images: Vec<&CanvasItem> = self
+            .selected_items()
+            .filter(|item| matches!(item.kind, CanvasItemKind::Image { .. }))
+            .collect();
+        if let [image] = images[..] {
+            let before = image.clone();
+            self.interaction = Interaction::Cropping {
+                id: before.id,
+                before,
+                drag: None,
+            };
+        }
+        delta
+    }
+
     fn pointer_down(
         &mut self,
         pos: ScreenPt,
@@ -309,6 +360,11 @@ impl SceneStore {
         clicks: u8,
     ) -> SceneDelta {
         let world = camera::screen_to_world(self.camera, pos);
+        let press = Press {
+            screen: pos,
+            world,
+            moved: false,
+        };
         if let Interaction::EditingNote { id, .. } = self.interaction
             && self
                 .items
@@ -317,12 +373,27 @@ impl SceneStore {
         {
             return SceneDelta::default();
         }
+        if button == PointerButton::Primary
+            && !modifiers.space
+            && let Interaction::Cropping { id, drag, .. } = &mut self.interaction
+            && let Some(image) = self.items.get(id)
+        {
+            if let Some(FrameHandle::Resize(handle)) =
+                hit::hit_test_handle(image.obb(), self.camera, pos, HANDLE_RADIUS_PX)
+                && let CanvasItemKind::Image { crop, .. } = image.kind
+            {
+                *drag = Some(CropDrag {
+                    press,
+                    handle,
+                    from: crop.unwrap_or(NormalizedRect::FULL),
+                });
+                return SceneDelta::default();
+            }
+            if crop::uncropped_world_box(image).is_some_and(|full| full.contains(world)) {
+                return SceneDelta::default();
+            }
+        }
         let delta = self.settle();
-        let press = Press {
-            screen: pos,
-            world,
-            moved: false,
-        };
         self.interaction = match button {
             PointerButton::Middle => Interaction::Panning { last: pos },
             PointerButton::Primary if modifiers.space => Interaction::Panning { last: pos },
@@ -396,7 +467,23 @@ impl SceneStore {
         let world = camera::screen_to_world(self.camera, pos);
         let mut interaction = std::mem::take(&mut self.interaction);
         match &mut interaction {
-            Interaction::Idle | Interaction::EditingNote { .. } => {}
+            Interaction::Idle
+            | Interaction::EditingNote { .. }
+            | Interaction::Cropping { drag: None, .. } => {}
+            Interaction::Cropping {
+                id,
+                before,
+                drag: Some(drag),
+            } => {
+                if travelled(&mut drag.press, pos)
+                    && let Some(full) = crop::uncropped_world_box(before)
+                {
+                    let drag = *drag;
+                    self.modify(*id, |item| {
+                        crop::drag_crop(item, full, drag.from, drag.handle, world);
+                    });
+                }
+            }
             Interaction::Panning { last } => {
                 self.set_camera(camera::pan(
                     self.camera,
@@ -499,6 +586,14 @@ impl SceneStore {
             }
             editing @ Interaction::EditingNote { .. } => {
                 self.interaction = editing;
+                SceneDelta::default()
+            }
+            Interaction::Cropping { id, before, .. } => {
+                self.interaction = Interaction::Cropping {
+                    id,
+                    before,
+                    drag: None,
+                };
                 SceneDelta::default()
             }
             Interaction::Idle | Interaction::Panning { .. } => SceneDelta::default(),
