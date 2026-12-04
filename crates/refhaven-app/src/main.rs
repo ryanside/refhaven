@@ -81,6 +81,8 @@ fn main() -> ExitCode {
             drag_regions: true,
             ..Chrome::DEFAULT
         })
+        .on_close(|s, _| s.flush())
+        .on_quit(|s, _| s.flush())
         .on_ready(move |window| {
             let window = window.clone();
             handle.update(move |s, _| s.window.window_handle = Some(window));

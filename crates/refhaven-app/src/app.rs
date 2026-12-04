@@ -4,12 +4,12 @@
 //! the deltas it returns to the library, and keeps the board's refs and pixels beside it.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use refhaven_core::{
     CanvasOp, CollectionRecord, Command as LibraryCommand, CommandOutcome, CoreError, Library,
-    RefRecord,
+    MAX_IMAGE_BYTES, RefRecord,
 };
 use refhaven_scene::{
     BlobHash, Camera, CanvasItem, CanvasItemKind, CollectionId, Interaction, ItemId, NoteColor,
@@ -196,8 +196,9 @@ impl AppState {
         self.track_note_editing();
     }
 
-    /// Writes a committed scene change to the library in one transaction.
-    pub fn persist_delta(&mut self, delta: SceneDelta) {
+    /// Writes a committed scene change to the library in one transaction. When the library
+    /// refuses it, the board goes back to what the library holds.
+    fn persist_delta(&mut self, delta: SceneDelta) {
         if delta.is_empty() {
             return;
         }
@@ -215,6 +216,7 @@ impl AppState {
         });
         if let Err(error) = result {
             self.report("Couldn't save the board", &error);
+            self.reload_board();
         }
     }
 
@@ -241,25 +243,54 @@ impl AppState {
     /// Saves each image to the library and lays them in a row centered on `at`, as one undoable
     /// edit. Bytes the library refuses are skipped and counted in the status message.
     pub fn import_images(&mut self, images: Vec<NamedImage>, at: WorldPt) {
-        let total = images.len();
-        let mut saved = Vec::new();
+        let mut imported = Imported::default();
         for image in images {
             let name = image.name.clone();
-            let outcome = self.library.apply(LibraryCommand::SaveImage {
-                bytes: image.bytes,
-                name: image.name,
-                note: None,
-                source_url: None,
-                collection_id: None,
-            });
-            match outcome {
-                Ok(CommandOutcome::ImageSaved { record, .. }) => saved.push(record),
-                Ok(_) => {}
-                Err(error) => eprintln!("refhaven: skipped {name}: {error}"),
-            }
+            let outcome = self.save_image(image);
+            imported.count(&name, outcome);
         }
-        let added = saved.len();
-        self.toast(import_message(added, total - added));
+        self.place_imported(imported, at);
+    }
+
+    /// Imports image files at `at`, reading and saving one at a time. A file over the library's
+    /// size limit is turned away before it is read. Folders and unreadable files are skipped
+    /// like any other file that isn't an image.
+    pub fn import_files(&mut self, paths: &[PathBuf], at: WorldPt) {
+        let mut imported = Imported::default();
+        for path in paths {
+            let name = path
+                .file_name()
+                .map_or_else(|| "Image".to_owned(), |n| n.to_string_lossy().into_owned());
+            let outcome = read_image_file(path).and_then(|bytes| {
+                self.save_image(NamedImage {
+                    name: name.clone(),
+                    bytes,
+                })
+            });
+            imported.count(&name, outcome);
+        }
+        self.place_imported(imported, at);
+    }
+
+    fn save_image(&mut self, image: NamedImage) -> Result<RefRecord, CoreError> {
+        let outcome = self.library.apply(LibraryCommand::SaveImage {
+            bytes: image.bytes,
+            name: image.name,
+            note: None,
+            source_url: None,
+            collection_id: None,
+        })?;
+        let CommandOutcome::ImageSaved { record, .. } = outcome else {
+            unreachable!("saving an image answers ImageSaved, not {outcome:?}");
+        };
+        Ok(record)
+    }
+
+    /// Lays the images an import saved in a row centered on `at`, as one undoable edit, and
+    /// says how the import went.
+    fn place_imported(&mut self, imported: Imported, at: WorldPt) {
+        self.toast(imported.message());
+        let saved = imported.saved;
         if saved.is_empty() {
             return;
         }
@@ -284,21 +315,6 @@ impl AppState {
         self.persist_delta(delta);
         self.track_note_editing();
         self.request_images();
-    }
-
-    /// Reads image files from disk and imports them at `at`. Folders and unreadable files are
-    /// skipped like any other file that isn't an image.
-    pub fn import_files(&mut self, paths: &[PathBuf], at: WorldPt) {
-        let images = paths
-            .iter()
-            .map(|path| NamedImage {
-                name: path
-                    .file_name()
-                    .map_or_else(|| "Image".to_owned(), |n| n.to_string_lossy().into_owned()),
-                bytes: std::fs::read(path).unwrap_or_default(),
-            })
-            .collect();
-        self.import_images(images, at);
     }
 
     /// Pastes the clipboard's image or image files at the middle of the view.
@@ -337,17 +353,23 @@ impl AppState {
         }
     }
 
-    /// Saves this board's camera and shows another collection.
+    /// Saves this board's open note and camera, and shows another collection.
     pub fn switch_collection(&mut self, id: CollectionId) {
         self.ui.collections_menu_open = false;
         if id == self.active {
             return;
         }
-        self.dispatch(SceneInput::Command(refhaven_scene::Command::CommitNote));
-        self.save_camera();
+        self.flush();
         if let Err(error) = self.load_board(id) {
             self.report("Couldn't open the collection", &error);
         }
+    }
+
+    /// Saves what is still only in memory: the note being typed and a view that hasn't
+    /// settled. The window's close and quit hooks run it, and so does dropping the state.
+    pub fn flush(&mut self) {
+        self.dispatch(SceneInput::Command(refhaven_scene::Command::CommitNote));
+        self.save_camera();
     }
 
     /// Creates a collection and switches to it.
@@ -379,6 +401,16 @@ impl AppState {
         self.camera_due = None;
         self.request_images();
         Ok(())
+    }
+
+    /// Puts the board back to what the library holds, keeping the view. Undo history goes
+    /// with it, since its steps lead to states the library never took.
+    fn reload_board(&mut self) {
+        let camera = self.scene.camera();
+        match self.load_board(self.active) {
+            Ok(()) => self.scene.set_camera(camera),
+            Err(error) => self.report("Couldn't reload the board", &error),
+        }
     }
 
     /// Writes the camera if it moved since the last write.
@@ -517,6 +549,71 @@ impl AppState {
     }
 }
 
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Reads an image file, turning one over the library's size limit away before reading it.
+fn read_image_file(path: &Path) -> Result<Vec<u8>, CoreError> {
+    let byte_size = std::fs::metadata(path)?.len();
+    if byte_size > MAX_IMAGE_BYTES as u64 {
+        return Err(CoreError::ImageTooLarge {
+            byte_size: usize::try_from(byte_size).unwrap_or(usize::MAX),
+            max_bytes: MAX_IMAGE_BYTES,
+        });
+    }
+    Ok(std::fs::read(path)?)
+}
+
+/// What an import saved, and how many files it turned away and why.
+#[derive(Default)]
+struct Imported {
+    saved: Vec<RefRecord>,
+    too_large: usize,
+    other: usize,
+}
+
+impl Imported {
+    fn count(&mut self, name: &str, outcome: Result<RefRecord, CoreError>) {
+        match outcome {
+            Ok(record) => self.saved.push(record),
+            Err(error) => {
+                eprintln!("refhaven: skipped {name}: {error}");
+                match error {
+                    CoreError::ImageTooLarge { .. } => self.too_large += 1,
+                    _ => self.other += 1,
+                }
+            }
+        }
+    }
+
+    fn message(&self) -> String {
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let added = self.saved.len();
+        if added == 0 && self.too_large == 0 {
+            return "Nothing added: no images there".to_owned();
+        }
+        let mut parts = vec![match added {
+            0 => "Nothing added".to_owned(),
+            n => format!("Added {n} image{}", plural(n)),
+        }];
+        if self.too_large > 0 {
+            let limit_mb = MAX_IMAGE_BYTES / (1024 * 1024);
+            parts.push(format!("{} over the {limit_mb} MB limit", self.too_large));
+        }
+        if self.other > 0 {
+            parts.push(format!(
+                "skipped {} other file{}",
+                self.other,
+                plural(self.other)
+            ));
+        }
+        parts.join(" · ")
+    }
+}
+
 fn new_image_item(ref_id: RefId, size: Size, center: WorldPt) -> CanvasItem {
     CanvasItem {
         id: ItemId::new(),
@@ -535,18 +632,5 @@ fn new_image_item(ref_id: RefId, size: Size, center: WorldPt) -> CanvasItem {
             grayscale: false,
             opacity: 1.0,
         },
-    }
-}
-
-fn import_message(added: usize, skipped: usize) -> String {
-    let plural = |n: usize| if n == 1 { "" } else { "s" };
-    match (added, skipped) {
-        (0, _) => "Nothing added: no images there".to_owned(),
-        (n, 0) => format!("Added {n} image{}", plural(n)),
-        (n, s) => format!(
-            "Added {n} image{} · skipped {s} other file{}",
-            plural(n),
-            plural(s)
-        ),
     }
 }

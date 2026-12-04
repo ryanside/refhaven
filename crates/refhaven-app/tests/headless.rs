@@ -9,8 +9,8 @@ use std::sync::Arc;
 use image::{ImageFormat, Rgb, RgbImage};
 use refhaven_app::{AppState, WindowMode};
 use refhaven_core::{
-    CanvasItem, CanvasItemKind, CanvasOp, CollectionId, Command, ItemId, Library, NoteColor,
-    Radians, RefId,
+    CanvasItem, CanvasItemKind, CanvasOp, CollectionId, Command, CommandOutcome, ItemId, Library,
+    MAX_IMAGE_BYTES, NoteColor, Radians, RefId,
 };
 use refhaven_scene::hit::frame_handles;
 use refhaven_scene::{
@@ -96,6 +96,25 @@ fn open_app(dir: &Path) -> Runtime<AppState> {
     }
     frames(&mut rt, 3);
     rt
+}
+
+fn create_collection(library: &mut Library, name: &str) -> CollectionId {
+    match library.apply(Command::CreateCollection {
+        name: name.to_owned(),
+    }) {
+        Ok(CommandOutcome::Collection(record)) => record.id,
+        other => panic!("expected a collection, got {other:?}"),
+    }
+}
+
+fn toast_text(rt: &Runtime<AppState>) -> String {
+    rt.state
+        .ui
+        .status_toast
+        .as_ref()
+        .expect("a status toast")
+        .text
+        .clone()
 }
 
 fn frames(rt: &mut Runtime<AppState>, n: usize) {
@@ -722,6 +741,97 @@ fn ref_of(item: &CanvasItem) -> RefId {
 }
 
 #[test]
+fn a_write_the_library_refuses_puts_the_board_back_as_sqlite_holds_it() {
+    let (dir, inbox) = library_with_references(2);
+    let mut rt = open_app(dir.path());
+    type_text(&mut rt, "f");
+    let images = images_by_name(&rt);
+    let (taken, kept) = (images[0].1.clone(), images[1].1.clone());
+
+    // Another writer moves the first image onto a board of its own.
+    let mut other = Library::open(dir.path()).expect("second connection");
+    let elsewhere = create_collection(&mut other, "Elsewhere");
+    other
+        .apply(Command::ApplyCanvas {
+            collection_id: inbox,
+            ops: vec![CanvasOp::Remove(taken.id)],
+        })
+        .expect("take the image off the inbox");
+    other
+        .apply(Command::ApplyCanvas {
+            collection_id: elsewhere,
+            ops: vec![CanvasOp::Upsert(taken.clone())],
+        })
+        .expect("put it elsewhere");
+
+    let from = on_screen(&rt, taken.center);
+    drag(&mut rt, from, ScreenPt::new(from.x + 60.0, from.y + 40.0));
+
+    let toast = toast_text(&rt);
+    assert!(toast.starts_with("Couldn't save the board"), "{toast}");
+    assert_eq!(
+        scene_items(&rt),
+        sorted(stored(dir.path(), inbox)),
+        "the board shows what SQLite holds"
+    );
+    assert!(rt.state.scene().item(taken.id).is_none());
+    assert!(
+        !rt.state.scene().can_undo(),
+        "no undo step for an edit SQLite refused"
+    );
+
+    let from = on_screen(&rt, kept.center);
+    drag(&mut rt, from, ScreenPt::new(from.x + 60.0, from.y + 40.0));
+    assert_ne!(scene_item(&rt, kept.id).center, kept.center);
+    assert_eq!(
+        scene_items(&rt),
+        sorted(stored(dir.path(), inbox)),
+        "later edits save as before"
+    );
+}
+
+#[test]
+fn closing_mid_edit_saves_the_note_and_the_moved_view() {
+    let (dir, inbox) = library_with_references(1);
+    let mut rt = open_app(dir.path());
+    type_text(&mut rt, "n");
+    let note_id = rt.state.ui.editing_note.expect("N starts a note");
+    type_text(&mut rt, "Half a thought");
+    rt.wheel_event(WheelEvent::new(-140.0, -60.0).at(80.0, 700.0).precise(true));
+    frames(&mut rt, 2);
+    let camera = rt.state.scene().camera();
+    let unsaved = Library::open(dir.path())
+        .expect("reopen")
+        .load_canvas(inbox)
+        .expect("load");
+    assert_ne!(
+        unsaved.collection.camera, camera,
+        "the pan hasn't settled into SQLite yet"
+    );
+    assert_eq!(rt.state.ui.editing_note, Some(note_id), "the note is open");
+
+    drop(rt);
+
+    let saved = Library::open(dir.path())
+        .expect("reopen")
+        .load_canvas(inbox)
+        .expect("load");
+    assert_eq!(saved.collection.camera, camera);
+    let note = saved
+        .items
+        .iter()
+        .find(|item| item.id == note_id)
+        .expect("the note is stored");
+    assert_eq!(
+        note.kind,
+        CanvasItemKind::Note {
+            text: "Half a thought".into(),
+            color: NoteColor::Sand,
+        }
+    );
+}
+
+#[test]
 fn opening_a_board_with_a_trashed_member_keeps_its_group_in_sqlite() {
     let (dir, inbox) = library_with_references(1);
     let mut library = Library::open(dir.path()).expect("open library");
@@ -789,4 +899,33 @@ fn opening_a_board_with_a_trashed_member_keeps_its_group_in_sqlite() {
     );
     let rt = open_app(dir.path());
     assert_eq!(scene_items(&rt), grouped, "and the board shows it whole");
+}
+
+#[test]
+fn a_file_over_the_size_limit_is_turned_away_unread_and_the_rest_land() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, inbox) = library_with_references(0);
+    let mut rt = open_app(dir.path());
+    let downloads = TempDir::new().expect("temp dir");
+    let huge = downloads.path().join("huge.png");
+    std::fs::File::create(&huge)
+        .and_then(|file| file.set_len(MAX_IMAGE_BYTES as u64 + 1))
+        .expect("a sparse oversized file");
+    // Unreadable, so only its size can turn it away.
+    std::fs::set_permissions(&huge, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let mut paths = Vec::new();
+    for index in [2, 3] {
+        let path = downloads.path().join(reference_name(index));
+        std::fs::write(&path, reference_bytes(index)).expect("write image");
+        paths.push(path);
+    }
+    paths.insert(1, huge);
+
+    rt.drop_files(paths, Some((600.0, 400.0)));
+    frames(&mut rt, 2);
+
+    assert_eq!(toast_text(&rt), "Added 2 images · 1 over the 50 MB limit");
+    assert_eq!(rt.state.scene().items().len(), 2);
+    assert_eq!(sorted(stored(dir.path(), inbox)), scene_items(&rt));
 }
