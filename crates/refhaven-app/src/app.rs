@@ -239,10 +239,7 @@ impl AppState {
             ops,
         });
         match result {
-            Ok(_) => {
-                self.prune_preserved_parents();
-                self.sync_images();
-            }
+            Ok(_) => self.sync_images(),
             Err(error) => {
                 self.report("Couldn't save the board", &error);
                 self.reload_board();
@@ -266,14 +263,6 @@ impl AppState {
                 SceneMutation::Remove(id) => CanvasOp::Remove(id),
             })
             .collect()
-    }
-
-    fn prune_preserved_parents(&mut self) {
-        self.preserved_parents.retain(|id, _| {
-            self.scene
-                .item(*id)
-                .is_some_and(|item| item.parent.is_none())
-        });
     }
 
     pub fn set_viewport(&mut self, viewport: (f32, f32)) {
@@ -435,48 +424,30 @@ impl AppState {
         note_saved
     }
 
-    /// Writes the active note draft to SQLite before ending edit mode. If SQLite refuses the
-    /// write (for example `BUSY`), the editor and draft stay intact so a later flush can retry.
+    /// Writes the active note draft (and any group dissolution from emptying a grouped note) to
+    /// SQLite before mutating `self.scene`. If SQLite refuses the write, the scene, editor, and
+    /// draft stay intact so a later flush can retry.
     fn flush_editing_note(&mut self) -> bool {
-        let Some(note_id) = self.ui.editing_note else {
+        if self.ui.editing_note.is_none() {
             return true;
-        };
+        }
         self.sync_note_draft();
-        let Some(mut item) = self.scene.item(note_id).cloned() else {
-            self.ui.editing_note = None;
-            return true;
-        };
-        let is_empty = match &item.kind {
-            CanvasItemKind::Note { text, .. } => text.trim().is_empty(),
-            _ => false,
-        };
-        if item.parent.is_none()
-            && let Some(&group_id) = self.preserved_parents.get(&item.id)
-        {
-            item.parent = Some(group_id);
-        }
-        let op = if is_empty {
-            CanvasOp::Remove(note_id)
-        } else {
-            CanvasOp::Upsert(item)
-        };
-        match self.library.apply(LibraryCommand::ApplyCanvas {
-            collection_id: self.active,
-            ops: vec![op],
-        }) {
-            Ok(_) => {
-                let _ = self
-                    .scene
-                    .handle(SceneInput::Command(refhaven_scene::Command::CommitNote));
-                self.prune_preserved_parents();
-                self.track_note_editing();
-                true
-            }
-            Err(error) => {
+        let mut next = self.scene.clone();
+        let output = next.handle(SceneInput::Command(refhaven_scene::Command::CommitNote));
+        if !output.delta.is_empty() {
+            let ops = self.canvas_ops_from_delta(output.delta);
+            if let Err(error) = self.library.apply(LibraryCommand::ApplyCanvas {
+                collection_id: self.active,
+                ops,
+            }) {
                 self.report("Couldn't save the board", &error);
-                false
+                return false;
             }
         }
+        self.scene = next;
+        self.track_note_editing();
+        self.sync_images();
+        true
     }
 
     /// Creates a collection and switches to it.

@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use refhaven_app::{AppState, DEFAULT_VIEWPORT, ReleaseShortcut, WindowMode};
 use refhaven_core::Library;
-use rune::{App, AppHandle, AppSpec, Chrome, Shortcut, WindowOptions};
+use rune::{App, AppHandle, AppSpec, Chrome, CloseResponse, QuitResponse, Shortcut, WindowOptions};
 
 /// What the command line asked for.
 struct Launch {
@@ -81,6 +81,20 @@ fn main() -> ExitCode {
         .chrome(Chrome {
             drag_regions: true,
             ..Chrome::DEFAULT
+        })
+        .on_close_request(|s, _| {
+            if s.flush() {
+                CloseResponse::Close
+            } else {
+                CloseResponse::Defer
+            }
+        })
+        .on_quit_request(|s, _| {
+            if s.flush() {
+                QuitResponse::Quit
+            } else {
+                QuitResponse::Defer
+            }
         })
         .on_close(|s, _| {
             let _ = s.flush();

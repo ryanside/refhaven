@@ -1317,3 +1317,102 @@ fn failed_open_on_corrupted_board_does_not_overwrite_saved_camera() {
         "failed startup did not overwrite saved camera"
     );
 }
+
+#[test]
+fn flushing_an_emptied_grouped_note_dissolves_the_group_in_sqlite() {
+    let (dir, inbox) = library_with_references(1);
+    let mut rt = open_app(dir.path());
+    type_text(&mut rt, "n");
+    type_text(&mut rt, "Temporary note");
+    key(&mut rt, Key::Escape, Mods::default());
+    frames(&mut rt, 2);
+
+    shortcut(&mut rt, 'a', false);
+    shortcut(&mut rt, 'g', false);
+    frames(&mut rt, 2);
+    assert_eq!(stored(dir.path(), inbox).len(), 3, "image, note, and group");
+
+    let note_id = rt
+        .state
+        .scene()
+        .items()
+        .values()
+        .find(|i| matches!(i.kind, CanvasItemKind::Note { .. }))
+        .expect("note exists")
+        .id;
+    let note_at = on_screen(&rt, rt.state.scene().item(note_id).unwrap().center);
+    click(&mut rt, note_at);
+    click(&mut rt, note_at);
+    frames(&mut rt, 2);
+    assert_eq!(rt.state.ui.editing_note, Some(note_id));
+
+    rt.state.ui.note_draft.text.clear();
+    assert!(rt.state.flush(), "flushing emptied grouped note succeeds");
+
+    let items = stored(dir.path(), inbox);
+    assert_eq!(items.len(), 1, "note and two-member group both removed");
+    assert!(items[0].parent.is_none(), "surviving image parent cleared");
+    assert_eq!(sorted(items), scene_items(&rt));
+}
+
+#[test]
+fn undoing_a_deleted_surviving_member_keeps_its_hidden_group_parent() {
+    let (dir, inbox) = library_with_references(1);
+    let mut rt = open_app(dir.path());
+    type_text(&mut rt, "n");
+    type_text(&mut rt, "Surviving note");
+    key(&mut rt, Key::Escape, Mods::default());
+    frames(&mut rt, 2);
+
+    shortcut(&mut rt, 'a', false);
+    shortcut(&mut rt, 'g', false);
+    frames(&mut rt, 2);
+
+    let image_ref = ref_of(&images_by_name(&rt)[0].1);
+    let note_id = rt
+        .state
+        .scene()
+        .items()
+        .values()
+        .find(|i| matches!(i.kind, CanvasItemKind::Note { .. }))
+        .expect("note exists")
+        .id;
+    drop(rt);
+
+    let mut lib = Library::open(dir.path()).expect("open library");
+    lib.apply(Command::TrashRef { id: image_ref })
+        .expect("trash grouped image");
+    drop(lib);
+
+    let mut rt = open_app(dir.path());
+    let at = on_screen(&rt, rt.state.scene().item(note_id).unwrap().center);
+    click(&mut rt, at);
+    key(&mut rt, Key::Delete, Mods::default());
+    frames(&mut rt, 2);
+    assert!(rt.state.scene().item(note_id).is_none());
+
+    shortcut(&mut rt, 'z', false);
+    frames(&mut rt, 2);
+    assert!(rt.state.scene().item(note_id).is_some());
+    drop(rt);
+
+    let mut lib = Library::open(dir.path()).expect("open library");
+    lib.apply(Command::RestoreRef { id: image_ref })
+        .expect("restore grouped image");
+    drop(lib);
+
+    let rt = open_app(dir.path());
+    let groups: Vec<_> = rt
+        .state
+        .scene()
+        .items()
+        .values()
+        .filter(|i| i.is_group())
+        .collect();
+    assert_eq!(groups.len(), 1, "group reunited after delete+undo+restore");
+    assert_eq!(
+        rt.state.scene().item(note_id).expect("note").parent,
+        Some(groups[0].id)
+    );
+    assert_eq!(stored(dir.path(), inbox).len(), 3);
+}
