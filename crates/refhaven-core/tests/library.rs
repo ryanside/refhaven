@@ -803,6 +803,53 @@ fn tags_normalize_and_feed_search_and_filters() {
 }
 
 #[test]
+fn listing_ref_tags_pairs_every_tag_with_its_refs_in_tag_order() {
+    let (_dir, mut library) = open();
+    assert_eq!(library.list_ref_tags().unwrap(), []);
+    let (sunset, _) = save_image(&mut library, png(40), "Beach sunset");
+    let (forest, _) = save_image(&mut library, png(41), "Forest path");
+    for (ref_id, tag) in [
+        (sunset.id, "warm"),
+        (forest.id, "moody"),
+        (forest.id, "warm"),
+    ] {
+        library
+            .apply(Command::AddTag {
+                ref_id,
+                tag: tag.to_owned(),
+            })
+            .unwrap();
+    }
+    library.apply(Command::TrashRef { id: forest.id }).unwrap();
+
+    let mut warm = [sunset.id, forest.id];
+    warm.sort();
+    assert_eq!(
+        library.list_ref_tags().unwrap(),
+        [
+            (forest.id, "moody".to_owned()),
+            (warm[0], "warm".to_owned()),
+            (warm[1], "warm".to_owned()),
+        ],
+        "a trashed ref keeps its tags"
+    );
+
+    library
+        .apply(Command::RemoveTag {
+            ref_id: forest.id,
+            tag: "warm".to_owned(),
+        })
+        .unwrap();
+    assert_eq!(
+        library.list_ref_tags().unwrap(),
+        [
+            (forest.id, "moody".to_owned()),
+            (sunset.id, "warm".to_owned()),
+        ]
+    );
+}
+
+#[test]
 fn updating_a_ref_validates_fields_and_reindexes_search() {
     let (_dir, mut library) = open();
     let (photo, _) = save_image(&mut library, png(40), "untitled");

@@ -16,7 +16,7 @@ use crate::records::{
     self, COLLECTION_SELECT, CanvasSnapshot, CollectionRecord, REF_SELECT, RefDetail, RefFilter,
     RefRecord,
 };
-use crate::{CoreError, canvas, search, validate};
+use crate::{CoreError, canvas, db, search, validate};
 
 pub const DEFAULT_COLLECTION_NAME: &str = "Inbox";
 
@@ -183,6 +183,17 @@ impl Library {
             tags,
             collections,
         })
+    }
+
+    /// Every tag with the ref that carries it, in tag order. A ref in the trash keeps its tags.
+    pub fn list_ref_tags(&self) -> Result<Vec<(RefId, String)>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT ref_id, name FROM tags ORDER BY name, ref_id")?;
+        let tags = stmt
+            .query_map([], |row| Ok((db::parse(row, 0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(tags)
     }
 
     pub fn blob_path(&self, hash: BlobHash) -> PathBuf {
