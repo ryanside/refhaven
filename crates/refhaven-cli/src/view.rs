@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use refhaven_core::{
-    Camera, CanvasItem, CollectionId, CollectionRecord, PlacedItem, RefDetail, RefId, RefRecord,
+    Camera, CanvasItem, CollectionId, CollectionRecord, PlacedItem, PurImportReport, RefDetail,
+    RefId, RefRecord,
 };
 use serde::Serialize;
 
@@ -105,6 +106,36 @@ pub struct AddedImage {
     /// True when the library already stored these exact bytes, so the new ref shares them.
     pub deduplicated: bool,
     pub placed: Option<PlacedItem>,
+}
+
+/// What a PureRef import made.
+#[derive(Debug, Clone, Serialize)]
+pub struct PurImportView {
+    /// The new collection the board was imported into.
+    pub collection: CollectionView,
+    /// Image items placed on the board.
+    pub images: usize,
+    /// Image items that reuse the ref of an earlier item showing the same image.
+    pub deduplicated: usize,
+    pub notes: usize,
+    /// Items, or recovered images, that could not be imported.
+    pub skipped: usize,
+    /// True when the file was not a readable PureRef 1.x board, so its embedded images were
+    /// recovered and laid out side by side instead.
+    pub used_fallback: bool,
+}
+
+impl From<PurImportReport> for PurImportView {
+    fn from(report: PurImportReport) -> Self {
+        Self {
+            collection: report.collection.into(),
+            images: report.images,
+            deduplicated: report.images.saturating_sub(report.refs),
+            notes: report.notes,
+            skipped: report.skipped,
+            used_fallback: report.used_fallback,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

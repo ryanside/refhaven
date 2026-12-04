@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::actions::{self, ImageOptions, RefQuery};
-use crate::view::{BoardView, CollectionView, RefDetailView, RefView};
+use crate::view::{BoardView, CollectionView, PurImportView, RefDetailView, RefView};
 use crate::{Error, mcp};
 
 /// A local library of reference images and the boards they are arranged on.
@@ -48,6 +48,13 @@ enum Cmd {
         /// Where the images came from, an http(s) URL.
         #[arg(long, value_name = "URL")]
         source: Option<String>,
+    },
+    /// Import a PureRef .pur board into a new collection.
+    ImportPur {
+        path: PathBuf,
+        /// The new collection's name. Defaults to the file's name without its extension.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// List refs, newest first.
     List {
@@ -207,6 +214,10 @@ fn run(
             let options =
                 ImageOptions::resolve(library, collection.as_deref(), tags, note, source)?;
             return add(library, &paths, &options, &mut out, stderr);
+        }
+        Cmd::ImportPur { path, name } => {
+            let import = actions::import_pur(library, &path, name)?;
+            out.emit(&import, |w| write_import(w, &import))?;
         }
         Cmd::List {
             collection,
@@ -428,6 +439,30 @@ fn tag_list(tags: &[String]) -> String {
     } else {
         tags.join(", ")
     }
+}
+
+fn write_import(w: &mut dyn Write, import: &PurImportView) -> io::Result<()> {
+    writeln!(
+        w,
+        "Imported into collection {}",
+        collection_line(&import.collection)
+    )?;
+    let rows = [
+        ("images", import.images),
+        ("deduplicated", import.deduplicated),
+        ("notes", import.notes),
+        ("skipped", import.skipped),
+    ];
+    rows.iter()
+        .try_for_each(|(label, count)| writeln!(w, "{label:<12} {count}"))?;
+    if import.used_fallback {
+        writeln!(
+            w,
+            "The file is not a readable PureRef 1.x board, so its embedded images were \
+             recovered and placed side by side."
+        )?;
+    }
+    Ok(())
 }
 
 fn write_detail(w: &mut dyn Write, detail: &RefDetailView) -> io::Result<()> {

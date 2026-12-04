@@ -15,8 +15,8 @@ use refhaven_scene::{PLACEMENT_GAP, Size, WorldRect, item_aabb, key_after, place
 
 use crate::Error;
 use crate::view::{
-    AddedImage, BoardItem, BoardView, CollectionView, LibrarySummary, RefDetailView, RefView,
-    TagsView,
+    AddedImage, BoardItem, BoardView, CollectionView, LibrarySummary, PurImportView, RefDetailView,
+    RefView, TagsView,
 };
 
 /// Finds a collection by id, or by its name compared without regard to case.
@@ -179,6 +179,16 @@ fn read_image_file(path: &Path) -> Result<Vec<u8>, CoreError> {
         return Err(too_large(bytes.len()));
     }
     Ok(bytes)
+}
+
+/// Imports the PureRef board at `path` into a new collection, named `name` or else after the
+/// file.
+pub fn import_pur(
+    library: &mut Library,
+    path: &Path,
+    name: Option<String>,
+) -> Result<PurImportView, Error> {
+    Ok(library.import_pur_file(path, name)?.into())
 }
 
 #[derive(Debug, Default)]

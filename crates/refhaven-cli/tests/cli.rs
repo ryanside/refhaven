@@ -7,8 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::{BIN, path_str, write_oversized, write_png};
-use serde_json::Value;
+use common::{
+    BIN, import_counts, names, path_str, png, shown, write_oversized, write_png, write_pur_board,
+};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 struct Refhaven {
@@ -251,6 +253,103 @@ fn add_with_a_bad_tag_or_collection_saves_nothing() {
         rh.fails(1, ["add", path_str(&a), "--collection", "Nowhere"])
             .contains("no collection")
     );
+    assert!(rh.list_ids(&[]).is_empty());
+}
+
+#[test]
+fn import_pur_lays_a_pureref_board_out_in_a_new_collection() {
+    let rh = Refhaven::new();
+    let path = write_pur_board(rh.files(), "Mood Board.pur");
+
+    let import = rh.json(["import-pur", path_str(&path)]);
+    assert_eq!(import["collection"]["name"], "Mood Board");
+    assert_eq!(
+        import_counts(&import),
+        json!({ "images": 3, "deduplicated": 1, "notes": 2, "skipped": 0, "used_fallback": false })
+    );
+
+    let id = import["collection"]["id"].as_str().unwrap();
+    let board = rh.json(["board", id]);
+    assert_eq!(
+        shown(&board),
+        ["Alpha", "Beta", "Alpha", "Warm light", "Cool shade"]
+    );
+    let items = &board["items"];
+    assert_eq!(items[0]["kind"]["ref_id"], items[2]["kind"]["ref_id"]);
+    let refs = rh.json(["list", "--collection", id]);
+    let mut ref_names = names(&refs);
+    ref_names.sort_unstable();
+    assert_eq!(ref_names, ["Alpha", "Beta"]);
+
+    let text = rh.text(["import-pur", path_str(&path), "--name", "Picked"]);
+    let mut lines = text.lines();
+    assert!(lines.next().unwrap().ends_with("  Picked"), "{text}");
+    let counts: Vec<Vec<&str>> = lines
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            ["images", "3"],
+            ["deduplicated", "1"],
+            ["notes", "2"],
+            ["skipped", "0"]
+        ]
+    );
+    assert_eq!(
+        names(&rh.json(["collections", "list"])),
+        ["Inbox", "Mood Board", "Picked"]
+    );
+}
+
+#[test]
+fn import_pur_recovers_the_images_in_a_file_that_is_not_a_pureref_1_board() {
+    let rh = Refhaven::new();
+    // Chunks that walk from IHDR to IEND but hold no image a decoder accepts.
+    let mut broken_png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    broken_png.extend([0; 17]);
+    broken_png.extend(b"\0\0\0\0IEND\xae\x42\x60\x82");
+    let path = rh.files().join("scan.pur");
+    let bytes = [b"PUREREF2".to_vec(), png(1), broken_png, png(2)].concat();
+    fs::write(&path, bytes).unwrap();
+
+    let import = rh.json(["import-pur", path_str(&path)]);
+    assert_eq!(import["collection"]["name"], "scan");
+    assert_eq!(
+        import_counts(&import),
+        json!({ "images": 2, "deduplicated": 0, "notes": 0, "skipped": 1, "used_fallback": true })
+    );
+    let id = import["collection"]["id"].as_str().unwrap();
+    assert_eq!(rh.list_ids(&["--collection", id]).len(), 2);
+    assert_eq!(rh.json(["board", id])["items"].as_array().unwrap().len(), 2);
+
+    let text = rh.text(["import-pur", path_str(&path)]);
+    assert!(text.contains("recovered"), "{text}");
+}
+
+#[test]
+fn import_pur_turns_a_file_away_whole_and_makes_no_collection() {
+    let rh = Refhaven::new();
+    let board = write_pur_board(rh.files(), "board.pur");
+    let garbage = rh.files().join("garbage.pur");
+    fs::write(&garbage, "definitely not a board").unwrap();
+    let missing = rh.files().join("missing.pur");
+
+    assert!(
+        rh.fails(1, ["import-pur", path_str(&garbage)])
+            .contains("pur file")
+    );
+    assert!(
+        rh.fails(1, ["import-pur", path_str(&missing)])
+            .contains("io:")
+    );
+    assert!(
+        rh.fails(1, ["import-pur", path_str(&board), "--name", "  "])
+            .contains("collection name")
+    );
+    rh.fails(2, ["import-pur"]);
+
+    assert_eq!(names(&rh.json(["collections", "list"])), ["Inbox"]);
     assert!(rh.list_ids(&[]).is_empty());
 }
 

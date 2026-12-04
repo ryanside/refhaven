@@ -305,6 +305,13 @@ struct AddImageArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ImportPurArgs {
+    path: PathBuf,
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdateRefArgs {
     ref_id: RefId,
     name: Option<String>,
@@ -342,7 +349,7 @@ struct AddNoteArgs {
     y: Option<f64>,
 }
 
-const TOOLS: [Tool; 13] = [
+const TOOLS: [Tool; 14] = [
     Tool {
         name: "list_collections",
         description: "List every collection, oldest first. Each collection is a board.",
@@ -461,6 +468,28 @@ const TOOLS: [Tool; 13] = [
             let options =
                 ImageOptions::resolve(library, collection.as_deref(), tags, note, source_url)?;
             text(&actions::add_image(library, &path, name, &options)?)
+        },
+    },
+    Tool {
+        name: "import_pur",
+        description: "Import a PureRef .pur file (512 MiB at most) into a new collection. A \
+            PureRef 1.x board keeps its layout, and its texts become notes. Any other file gives \
+            up only its embedded images, placed side by side (used_fallback). Answers the new \
+            collection, how many image items (images) and notes it placed, how many of those \
+            image items reuse the ref of an earlier one showing the same image (deduplicated), \
+            and how many items it could not import (skipped).",
+        input_schema: || {
+            object(
+                json!({
+                    "path": string("Path to the .pur file. Use an absolute path; a relative one resolves against the server's working directory."),
+                    "name": string("The new collection's name, 1 to 255 characters. Defaults to the file's name without its extension."),
+                }),
+                &["path"],
+            )
+        },
+        call: |library, args| {
+            let ImportPurArgs { path, name } = arguments(args)?;
+            text(&actions::import_pur(library, &path, name)?)
         },
     },
     Tool {

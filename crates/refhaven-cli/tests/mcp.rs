@@ -10,7 +10,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use common::{BIN, path_str, write_oversized, write_png};
+use common::{
+    BIN, import_counts, names, path_str, shown, write_oversized, write_png, write_pur_board,
+};
 use refhaven_cli::mcp::serve;
 use refhaven_core::Library;
 use serde_json::{Value, json};
@@ -201,6 +203,7 @@ fn tools_list_gives_every_tool_a_schema_and_every_listed_tool_answers() {
         "search_refs",
         "get_ref",
         "add_image",
+        "import_pur",
         "update_ref",
         "tag_ref",
         "untag_ref",
@@ -329,6 +332,80 @@ fn tools_manage_refs_from_adding_to_restoring() {
     let items = server.tool("get_board", json!({ "collection": "Beach" }))["items"].clone();
     assert_eq!(items[0]["kind"]["ref_id"], id.as_str());
     assert_eq!(items[0]["ref_name"], "Dusk");
+}
+
+#[test]
+fn import_pur_lays_a_pureref_board_out_in_a_new_collection() {
+    let mut server = Server::new();
+    let path = path_str(&write_pur_board(server.files(), "Mood Board.pur")).to_owned();
+
+    let import = server.tool("import_pur", json!({ "path": path }));
+    assert_eq!(import["collection"]["name"], "Mood Board");
+    assert_eq!(
+        import_counts(&import),
+        json!({ "images": 3, "deduplicated": 1, "notes": 2, "skipped": 0, "used_fallback": false })
+    );
+
+    let id = import["collection"]["id"].clone();
+    let board = server.tool("get_board", json!({ "collection": id }));
+    assert_eq!(board["collection"], import["collection"]);
+    assert_eq!(
+        shown(&board),
+        ["Alpha", "Beta", "Alpha", "Warm light", "Cool shade"]
+    );
+    let items = &board["items"];
+    assert_eq!(items[0]["kind"]["ref_id"], items[2]["kind"]["ref_id"]);
+    let refs = server.tool("list_refs", json!({ "collection": id }));
+    let mut ref_names = names(&refs);
+    ref_names.sort_unstable();
+    assert_eq!(ref_names, ["Alpha", "Beta"]);
+
+    let named = server.tool("import_pur", json!({ "path": path, "name": "Picked" }));
+    assert_eq!(named["collection"]["name"], "Picked");
+    assert_eq!(
+        names(&server.tool("list_collections", json!({}))),
+        ["Inbox", "Mood Board", "Picked"]
+    );
+}
+
+#[test]
+fn import_pur_turns_a_file_away_whole_and_makes_no_collection() {
+    let mut server = Server::new();
+    let board = path_str(&write_pur_board(server.files(), "board.pur")).to_owned();
+    let garbage = server.files().join("garbage.pur");
+    std::fs::write(&garbage, "definitely not a board").unwrap();
+    let missing = server.files().join("missing.pur");
+
+    assert!(
+        server
+            .tool_error("import_pur", json!({ "path": garbage }))
+            .contains("pur file")
+    );
+    assert!(
+        server
+            .tool_error("import_pur", json!({ "path": missing }))
+            .contains("io:")
+    );
+    assert!(
+        server
+            .tool_error("import_pur", json!({ "path": board, "name": "  " }))
+            .contains("collection name")
+    );
+    for arguments in [json!({}), json!({ "path": board, "collection": "Inbox" })] {
+        assert_eq!(
+            server.error_code(
+                "tools/call",
+                json!({ "name": "import_pur", "arguments": arguments })
+            ),
+            -32602
+        );
+    }
+
+    assert_eq!(
+        names(&server.tool("list_collections", json!({}))),
+        ["Inbox"]
+    );
+    assert_eq!(server.tool("list_refs", json!({})), json!([]));
 }
 
 #[test]
@@ -615,7 +692,7 @@ fn the_binary_answers_each_request_on_stdout_as_it_arrives() {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
     ));
     assert_eq!(tools["id"], 2);
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 14);
 
     let add = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "add_image", "arguments": { "path": image, "collection": "Inbox" } } });
     let added = ask(&add.to_string());
