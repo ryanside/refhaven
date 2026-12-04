@@ -154,6 +154,17 @@ fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     files
 }
 
+/// Makes every later insert into `table` fail, as a write the database cannot finish does.
+fn refuse_inserts(dir: &std::path::Path, table: &str) {
+    rusqlite::Connection::open(dir.join("library.sqlite3"))
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse_{table} BEFORE INSERT ON {table}
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+        ))
+        .unwrap();
+}
+
 #[test]
 fn saving_the_same_bytes_twice_stores_one_byte_exact_blob() {
     let (dir, mut library) = open();
@@ -267,6 +278,43 @@ fn invalid_and_oversized_images_are_rejected_without_side_effects() {
     assert!(library.list_refs(RefFilter::default()).unwrap().is_empty());
     assert_eq!(op_count(&library), ops_before);
     assert!(files_under(&dir.path().join("blobs")).is_empty());
+}
+
+#[test]
+fn a_write_that_fails_after_storing_a_blob_deletes_only_the_blob_it_stored() {
+    let (dir, mut library) = open();
+    let (kept, _) = save_image(&mut library, png(1), "kept");
+    let inbox = library.ensure_default_collection().unwrap().id;
+    let ops_before = op_count(&library);
+    // An image is placed on a board only after its blob is on disk.
+    refuse_inserts(dir.path(), "canvas_items");
+
+    for (bytes, label) in [(png(2), "new bytes"), (png(1), "bytes already stored")] {
+        let saved = library.apply(Command::SaveImage {
+            bytes,
+            name: label.to_owned(),
+            note: None,
+            source_url: None,
+            collection_id: Some(inbox),
+        });
+        assert!(
+            matches!(saved, Err(CoreError::Sqlite(_))),
+            "{label}: {saved:?}"
+        );
+    }
+    // Bytes that are no board are recovered as one embedded image.
+    let imported = library.import_pur(&png(3), None);
+    assert!(
+        matches!(imported, Err(CoreError::Sqlite(_))),
+        "{imported:?}"
+    );
+
+    assert_eq!(op_count(&library), ops_before);
+    assert_eq!(
+        files_under(&dir.path().join("blobs")),
+        vec![kept.blob_path.clone()]
+    );
+    assert_eq!(library.read_blob(kept.blob.hash).unwrap(), png(1));
 }
 
 #[test]

@@ -1,4 +1,6 @@
-use refhaven_scene::{Camera, CanvasItem, CollectionId, ItemId, RefId};
+use std::cell::RefCell;
+
+use refhaven_scene::{BlobHash, Camera, CanvasItem, CollectionId, ItemId, RefId};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +93,8 @@ pub(crate) struct Execution<'a> {
     pub tx: &'a Connection,
     pub blobs: &'a BlobStore,
     pub now: i64,
+    /// The blobs this write put on disk, which a write that fails must delete again.
+    pub new_blobs: RefCell<Vec<BlobHash>>,
 }
 
 impl Execution<'_> {
@@ -253,8 +257,10 @@ impl Execution<'_> {
         if let Some(collection_id) = collection_id {
             self.touch_collection(collection_id)?;
         }
-        self.blobs.put(image)?;
         let blob = image.info();
+        if self.blobs.put(image)? {
+            self.new_blobs.borrow_mut().push(blob.hash);
+        }
         let inserted = self.tx.execute(
             "INSERT INTO blobs (hash, mime, byte_size, width, height, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (hash) DO NOTHING",

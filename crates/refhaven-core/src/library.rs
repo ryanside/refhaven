@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -73,7 +74,8 @@ impl Library {
         self.transact_ops(|execution| run(execution).map(|(value, op)| (value, vec![op])))
     }
 
-    /// Runs one write in a transaction and logs its ops in order, or changes nothing.
+    /// Runs one write in a transaction and logs its ops in order, or changes nothing. A write
+    /// that fails also deletes the blobs it put on disk, though not when the commit itself fails.
     pub(crate) fn transact_ops<T>(
         &mut self,
         run: impl FnOnce(&Execution<'_>) -> Result<(T, Vec<Op>), CoreError>,
@@ -82,16 +84,33 @@ impl Library {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (value, ops) = run(&Execution {
+        let execution = Execution {
             tx: &tx,
             blobs: &self.blobs,
             now,
-        })?;
-        for op in &ops {
-            oplog::append(&tx, op, now)?;
+            new_blobs: RefCell::default(),
+        };
+        let written = run(&execution).and_then(|(value, ops)| {
+            for op in &ops {
+                oplog::append(&tx, op, now)?;
+            }
+            Ok(value)
+        });
+        let new_blobs = execution.new_blobs.into_inner();
+        match written {
+            Ok(value) => {
+                tx.commit()?;
+                Ok(value)
+            }
+            Err(error) => {
+                // Every writer stores blobs inside its write transaction, and this one is still
+                // open, so no other writer can have reused these files.
+                for hash in new_blobs {
+                    self.blobs.discard(hash);
+                }
+                Err(error)
+            }
         }
-        tx.commit()?;
-        Ok(value)
     }
 
     pub fn list_collections(&self) -> Result<Vec<CollectionRecord>, CoreError> {

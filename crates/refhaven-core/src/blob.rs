@@ -129,13 +129,13 @@ impl BlobStore {
         })
     }
 
-    /// Stores the image unless its hash is already on disk. A crash leaves at most a
-    /// `.tmp` file beside the blobs, never a partial blob.
-    pub(crate) fn put(&self, image: &Image<'_>) -> Result<(), CoreError> {
+    /// Stores the image unless its hash is already on disk, and answers whether it wrote a new
+    /// file. A crash leaves at most a `.tmp` file beside the blobs, never a partial blob.
+    pub(crate) fn put(&self, image: &Image<'_>) -> Result<bool, CoreError> {
         let hash = image.info.hash;
         let path = self.blob_path(hash);
         if path.is_file() {
-            return Ok(());
+            return Ok(false);
         }
         let dir = self.root.join(hash.prefix());
         fs::create_dir_all(&dir)?;
@@ -144,7 +144,14 @@ impl BlobStore {
         if written.is_err() {
             fs::remove_file(&temp).ok();
         }
-        Ok(written?)
+        written?;
+        Ok(true)
+    }
+
+    /// Deletes a blob `put` wrote for a write that then failed. A file it cannot delete is
+    /// reused by the next save of the same bytes.
+    pub(crate) fn discard(&self, hash: BlobHash) {
+        fs::remove_file(self.blob_path(hash)).ok();
     }
 }
 
