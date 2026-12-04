@@ -1,12 +1,15 @@
 //! Canvas item storage. Every write here keeps `collection_refs` equal to the set of refs
 //! that have an image item on the collection's canvas.
 
-use refhaven_scene::{CanvasItem, CanvasItemKind, CollectionId, ItemId, Radians, RefId, WorldPt};
+use refhaven_scene::{
+    CanvasItem, CanvasItemKind, CollectionId, ItemId, PLACED_EDGE, PLACEMENT_GAP, Radians, RefId,
+    Size, WorldPt, WorldRect, fit_size, item_aabb, key_after, place_beside_layout,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::blob::BlobInfo;
 use crate::error::invalid;
-use crate::{CoreError, Entity, db, layout, validate};
+use crate::{CoreError, Entity, db, validate};
 
 /// Items in paint order, leaving out images whose ref is in the trash.
 pub(crate) fn live_items(
@@ -119,20 +122,25 @@ pub(crate) fn place_image(
     blob: BlobInfo,
     now: i64,
 ) -> Result<CanvasItem, CoreError> {
-    let frame = layout::place_beside(&live_items(tx, collection_id)?, blob.width, blob.height);
+    let live = live_items(tx, collection_id)?;
+    let board = WorldRect::union_all(live.iter().filter(|item| !item.is_group()).map(item_aabb));
+    let natural = Size::new(f64::from(blob.width), f64::from(blob.height));
+    let size = fit_size(natural, PLACED_EDGE);
+    let center = place_beside_layout(board, &[size], PLACEMENT_GAP)[0];
     let top_z: Option<String> = tx.query_row(
         "SELECT max(z) FROM canvas_items WHERE collection_id = ?1",
         [collection_id.to_string()],
         |row| row.get(0),
     )?;
+    let z = key_after(top_z.as_deref()).map_err(|error| CoreError::Parse(error.to_string()))?;
     let item = CanvasItem {
         id: ItemId::new(),
         parent: None,
-        center: frame.center,
-        width: frame.width,
-        height: frame.height,
+        center,
+        width: size.width,
+        height: size.height,
         rotation: Radians::ZERO,
-        z: layout::z_above(top_z.as_deref()),
+        z,
         kind: CanvasItemKind::Image {
             ref_id,
             crop: None,

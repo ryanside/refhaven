@@ -1,7 +1,8 @@
+use refhaven_scene::order::is_valid_key;
 use refhaven_scene::{Camera, CanvasItem, CanvasItemKind};
 
+use crate::CoreError;
 use crate::error::invalid;
-use crate::{CoreError, layout};
 
 const MAX_NAME_CHARS: usize = 255;
 const MAX_TAG_CHARS: usize = 50;
@@ -79,7 +80,7 @@ pub(crate) fn canvas_item(item: &CanvasItem) -> Result<(), CoreError> {
             "must be finite with a positive size",
         ));
     }
-    if !layout::is_z(&item.z) {
+    if !is_valid_key(&item.z) {
         return Err(invalid("z", "must be a fractional index key"));
     }
     if let CanvasItemKind::Image { opacity, .. } = item.kind

@@ -3,7 +3,6 @@ mod canvas;
 mod command;
 mod db;
 mod error;
-mod layout;
 mod library;
 mod oplog;
 mod records;
