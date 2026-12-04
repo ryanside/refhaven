@@ -1,0 +1,1 @@
+import{t as e}from"./r._refId-CJjUy9Du.js";import"./refs-CA5qMhw0.js";import{c as t}from"./index-Dgr0MKJE.js";import{t as n}from"./jsx-runtime-C3cWAN_r.js";var r=n(),i=({error:n})=>n instanceof Error&&n.message.includes(`ArgumentValidationError`)?(0,r.jsx)(e,{}):(0,r.jsx)(t,{error:n});export{i as errorComponent};

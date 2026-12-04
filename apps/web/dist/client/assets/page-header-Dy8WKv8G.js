@@ -1,0 +1,1 @@
+import{f as e}from"./sidebar-BPTEpyr6.js";import{t}from"./jsx-runtime-C3cWAN_r.js";var n=t();function r({title:t,children:r}){return(0,n.jsxs)(`header`,{className:`flex items-center gap-4 border-b p-3`,children:[(0,n.jsx)(e,{}),(0,n.jsx)(`h1`,{className:`font-medium`,children:t}),r]})}export{r as t};

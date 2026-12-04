@@ -1,0 +1,1 @@
+import{t as e}from"./page-header-Dy8WKv8G.js";import{t}from"./jsx-runtime-C3cWAN_r.js";var n=t();function r(){return(0,n.jsxs)(n.Fragment,{children:[(0,n.jsx)(e,{title:`Image`}),(0,n.jsx)(`p`,{className:`p-6`,children:`Image not found.`})]})}export{r as t};
