@@ -274,6 +274,13 @@ pub struct CanvasItem {
     pub kind: CanvasItemKind,
 }
 
+impl CanvasItem {
+    /// A group has no outline of its own: it is never drawn, hit, or selected by itself.
+    pub const fn is_group(&self) -> bool {
+        matches!(self.kind, CanvasItemKind::Group { .. })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum CanvasItemKind {
