@@ -59,9 +59,13 @@ pub fn key_between(a: Option<&str>, b: Option<&str>) -> Result<String, OrderErro
             if ib.len() < b.len() {
                 return Ok(ib.to_owned());
             }
-            decrement_integer(ib.as_bytes())
-                .map(into_string)
-                .ok_or(OrderError::Exhausted)
+            let below = decrement_integer(ib.as_bytes()).ok_or(OrderError::Exhausted)?;
+            // The reference library hands back the smallest integer here, a key with nothing
+            // before it. Extend it with a fraction instead, which still sorts below `b`.
+            if below == SMALLEST_INTEGER.as_bytes() {
+                return Ok(concat(&below, &midpoint(b"", None)));
+            }
+            Ok(into_string(below))
         }
         (Some(a), None) => {
             let (ia, fa) = split(a);

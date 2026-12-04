@@ -90,3 +90,19 @@ fn ends_and_middles_stay_ordered_and_short() {
         "appending grows keys by integer, not fraction"
     );
 }
+
+/// The integer part just above the reserved minimum, `A00000000000000000000000000`.
+const JUST_ABOVE_SMALLEST: &str = "A00000000000000000000000001";
+
+#[test]
+fn keys_before_the_one_above_the_smallest_stay_valid() {
+    let before = key_before(Some(JUST_ABOVE_SMALLEST)).unwrap();
+    assert!(is_valid_key(&before), "{before:?} is a valid key");
+    assert!(before.as_str() < JUST_ABOVE_SMALLEST);
+
+    let keys = n_keys_between(None, Some(JUST_ABOVE_SMALLEST), 5).unwrap();
+    assert_eq!(keys.len(), 5);
+    assert!(keys.iter().all(|key| is_valid_key(key)), "{keys:?}");
+    assert!(keys.windows(2).all(|w| w[0] < w[1]), "{keys:?}");
+    assert!(keys.last().unwrap().as_str() < JUST_ABOVE_SMALLEST);
+}

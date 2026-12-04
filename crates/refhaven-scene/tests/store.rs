@@ -454,3 +454,33 @@ fn visible_items_cull_by_turned_bounds_in_draw_order() {
     });
     assert_eq!(store.visible_items(0.0).len(), 4);
 }
+
+#[test]
+fn sending_several_to_back_just_above_the_smallest_key_keeps_every_key_valid() {
+    let mut lowest = image(1, 0.0, 0.0, 100.0, 100.0);
+    lowest.z = "A00000000000000000000000001".into();
+    let mut middle = image(2, 200.0, 0.0, 100.0, 100.0);
+    middle.z = "a0".into();
+    let mut top = note(3, 400.0, 0.0, 100.0, 100.0, "top");
+    top.z = "a1".into();
+    let mut store = SceneStore::new();
+    store.load_items(vec![lowest, middle, top]);
+    let mut db: BTreeMap<ItemId, CanvasItem> = store.items().clone();
+
+    store.select([id(2), id(3)]);
+    let delta = store.send_selected_to_back();
+    persist(&mut db, &delta);
+
+    assert_eq!(stack(&store), vec![id(2), id(3), id(1)]);
+    assert!(
+        store
+            .items()
+            .values()
+            .all(|item| order::is_valid_key(&item.z)),
+        "every key stays valid: {:?}",
+        store.items().values().map(|i| &i.z).collect::<Vec<_>>()
+    );
+    assert_eq!(&db, store.items());
+    store.undo();
+    assert_eq!(stack(&store), vec![id(1), id(2), id(3)]);
+}
