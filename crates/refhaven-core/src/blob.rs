@@ -3,7 +3,7 @@ use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use image::{ImageFormat, ImageReader};
+use image::{ImageFormat, ImageReader, Limits};
 use refhaven_scene::BlobHash;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -11,6 +11,11 @@ use uuid::Uuid;
 use crate::CoreError;
 
 pub const MAX_IMAGE_BYTES: usize = 50 * 1024 * 1024;
+
+/// The largest image `Image::decoded` decodes: 65,535 px a side and a gibibyte of pixels in
+/// memory. A larger one counts as undecodable.
+const MAX_DECODED_SIDE: u32 = 65_535;
+const MAX_DECODED_BYTES: u64 = 1 << 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageMime {
@@ -71,6 +76,8 @@ pub(crate) struct Image<'a> {
 }
 
 impl<'a> Image<'a> {
+    /// Checks the size and the header. The pixels stay unread, so bytes that pass can still
+    /// hold pixel data no decoder accepts.
     pub(crate) fn inspect(bytes: &'a [u8]) -> Result<Self, CoreError> {
         let byte_size = match u32::try_from(bytes.len()) {
             Ok(size) if bytes.len() <= MAX_IMAGE_BYTES => size,
@@ -100,6 +107,23 @@ impl<'a> Image<'a> {
             height,
         };
         Ok(Self { bytes, info })
+    }
+
+    /// Like `inspect`, and also decodes the pixels, so damaged pixel data is turned away.
+    pub(crate) fn decoded(bytes: &'a [u8]) -> Result<Self, CoreError> {
+        let image = Self::inspect(bytes)?;
+        let mut reader = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| CoreError::InvalidImage(e.to_string()))?;
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_DECODED_SIDE);
+        limits.max_image_height = Some(MAX_DECODED_SIDE);
+        limits.max_alloc = Some(MAX_DECODED_BYTES);
+        reader.limits(limits);
+        reader
+            .decode()
+            .map_err(|e| CoreError::InvalidImage(e.to_string()))?;
+        Ok(image)
     }
 
     pub(crate) const fn info(&self) -> BlobInfo {

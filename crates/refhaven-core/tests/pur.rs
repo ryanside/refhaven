@@ -22,6 +22,15 @@ fn encode(format: ImageFormat, width: u32, height: u32, seed: u8) -> Vec<u8> {
     bytes.into_inner()
 }
 
+/// `png` with the pixel data of its first `IDAT` chunk zeroed. Its header and its chunks still
+/// read as a PNG, and no decoder accepts the pixels.
+fn damage_pixels(mut png: Vec<u8>) -> Vec<u8> {
+    let kind = png.windows(4).position(|kind| kind == b"IDAT").unwrap();
+    let len = u32::from_be_bytes(png[kind - 4..kind].try_into().unwrap()) as usize;
+    png[kind + 4..kind + 4 + len].fill(0);
+    png
+}
+
 fn open() -> (TempDir, Library) {
     let dir = TempDir::new().unwrap();
     let library = Library::open(dir.path()).unwrap();
@@ -574,6 +583,59 @@ fn an_unreadable_container_gives_up_its_whole_embedded_images() {
         })
         .collect();
     assert_eq!(blobs, [png, jpeg, webp, gif]);
+}
+
+#[test]
+fn an_image_whose_pixels_do_not_decode_is_skipped_and_not_saved() {
+    let intact = encode(ImageFormat::Png, 40, 20, 1);
+    let damaged = damage_pixels(encode(ImageFormat::Png, 40, 20, 2));
+    let image_item = |id: u32| pur::ImageItem {
+        id,
+        head: pur::Head::Named(None, None),
+        transform: [1.0, 0.0, 0.0, 1.0, 100.0 * f64::from(id), 0.0],
+        z: f64::from(id),
+        pixmap: (40.0, 20.0),
+        crop: [(-20.0, -10.0), (20.0, 10.0)],
+        children: vec![],
+    };
+    let board = pur::file(
+        2,
+        &[damaged.clone(), intact.clone()],
+        |at| {
+            let mut items = image_item(0).write(at);
+            items.extend(image_item(1).write(at + items.len()));
+            items
+        },
+        &[(0, 0), (1, 1)],
+    );
+    let mut container = b"PUREREF2\0".to_vec();
+    container.extend(&damaged);
+    container.extend(&intact);
+
+    for (bytes, used_fallback) in [(board.bytes, false), (container, true)] {
+        let (_dir, mut library) = open();
+
+        let report = library.import_pur(&bytes, None).unwrap();
+
+        assert_eq!(
+            (
+                report.images,
+                report.refs,
+                report.skipped,
+                report.used_fallback
+            ),
+            (1, 1, 1, used_fallback)
+        );
+        let refs = library.list_refs(RefFilter::default()).unwrap();
+        let blobs: Vec<Vec<u8>> = refs
+            .iter()
+            .map(|record| library.read_blob(record.blob.hash).unwrap())
+            .collect();
+        assert_eq!(blobs, [intact.as_slice()], "fallback: {used_fallback}");
+        let shown = stacked(&library, &report);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(image_parts(&shown[0]).0, refs[0].id);
+    }
 }
 
 #[test]

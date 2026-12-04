@@ -178,10 +178,10 @@ impl<'a> Board<'a> {
     }
 
     fn laid_out(file: PurFile<'a>) -> Self {
-        let inspected: Vec<Option<Image<'a>>> = file
+        let decoded: Vec<Option<Image<'a>>> = file
             .images
             .iter()
-            .map(|image| Image::inspect(image.bytes).ok())
+            .map(|image| Image::decoded(image.bytes).ok())
             .collect();
         let mut board = Self::new(false);
         for item in file.items {
@@ -189,7 +189,7 @@ impl<'a> Board<'a> {
                 PurKind::Image { image, crop } => image.and_then(|index| {
                     let PurImage { name, source, .. } = &file.images[index];
                     let (name, source) = (name.as_deref(), source.as_deref());
-                    board.image_item(inspected[index]?, item.to_world, crop, name, source)
+                    board.image_item(decoded[index]?, item.to_world, crop, name, source)
                 }),
                 PurKind::Text { text, background } => note_item(text, background, item.to_world),
             };
@@ -205,7 +205,7 @@ impl<'a> Board<'a> {
         let mut board = Self::new(true);
         let mut shown = Vec::new();
         for bytes in found {
-            let Ok(image) = Image::inspect(bytes) else {
+            let Ok(image) = Image::decoded(bytes) else {
                 board.skipped += 1;
                 continue;
             };
