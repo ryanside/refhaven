@@ -613,6 +613,45 @@ fn malformed_messages_get_json_rpc_errors_and_the_server_keeps_going() {
 }
 
 #[test]
+fn a_request_id_must_be_a_string_or_an_integer() {
+    let mut server = Server::new();
+    // One message line with the id written as raw JSON.
+    let line = |id: &str, rest: &str| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},{rest}}}\n");
+    let create = r#""method":"tools/call","params":{"name":"create_collection","arguments":{"name":"Ghost"}}"#;
+
+    for bad in ["null", "1.5", "1.0", "true", "[]", "{}"] {
+        let replies = server.send(&line(bad, create));
+        assert_eq!(replies.len(), 1, "id {bad}: {replies:?}");
+        assert_eq!(
+            (&replies[0]["id"], &replies[0]["error"]["code"]),
+            (&Value::Null, &json!(-32600)),
+            "id {bad}"
+        );
+    }
+    let collections = server.tool("list_collections", json!({}));
+    assert_eq!(
+        names(&collections),
+        ["Inbox"],
+        "a refused request is not run"
+    );
+
+    // The error for a message with no method names its id only when a request may have that id.
+    let replies = server.send(&(line("1.5", r#""x":0"#) + &line("7", r#""x":0"#)));
+    let ids: Vec<_> = replies.iter().map(|reply| reply["id"].clone()).collect();
+    assert_eq!(ids, [Value::Null, json!(7)]);
+
+    for good in [r#""abc""#, r#""""#, "0", "-3", "18446744073709551615"] {
+        let replies = server.send(&line(good, r#""method":"ping""#));
+        let id: Value = serde_json::from_str(good).unwrap();
+        assert_eq!(
+            replies,
+            [json!({ "jsonrpc": "2.0", "id": id, "result": {} })],
+            "id {good}"
+        );
+    }
+}
+
+#[test]
 fn a_line_over_the_size_limit_is_refused_and_the_next_request_is_answered() {
     // A ping padded with spaces to `len` bytes, which is a valid request at any length.
     let ping = |id: u32, len: usize| {

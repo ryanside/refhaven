@@ -135,6 +135,33 @@ fn handle_line(library: &mut Library, line: &[u8], log: &mut dyn Write) -> Optio
     }
 }
 
+/// A message's `id` member. MCP takes a string or an integer as a request's id, so any other
+/// value, `null` among them, is `Invalid`.
+enum Id {
+    Missing,
+    Valid(Value),
+    Invalid,
+}
+
+impl Id {
+    fn of(id: Option<Value>) -> Self {
+        match id {
+            None => Self::Missing,
+            Some(Value::String(id)) => Self::Valid(Value::String(id)),
+            Some(Value::Number(id)) if id.is_i64() || id.is_u64() => Self::Valid(Value::Number(id)),
+            Some(_) => Self::Invalid,
+        }
+    }
+
+    /// The id an error names: the message's own when it is valid, and `null` otherwise.
+    fn echo(self) -> Value {
+        match self {
+            Self::Valid(id) => id,
+            Self::Missing | Self::Invalid => Value::Null,
+        }
+    }
+}
+
 /// Answers a request, or `None` for a notification or a response from the client.
 fn handle_message(library: &mut Library, message: Value, log: &mut dyn Write) -> Option<Value> {
     let Value::Object(mut message) = message else {
@@ -144,31 +171,41 @@ fn handle_message(library: &mut Library, message: Value, log: &mut dyn Write) ->
             "a message must be a JSON object".to_owned(),
         ));
     };
-    let id = message.remove("id");
+    let id = Id::of(message.remove("id"));
     let method = match message.remove("method") {
         Some(Value::String(method))
             if message.get("jsonrpc").and_then(Value::as_str) == Some("2.0") =>
         {
             method
         }
-        None if id.is_some()
+        None if !matches!(id, Id::Missing)
             && (message.contains_key("result") || message.contains_key("error")) =>
         {
             return None;
         }
         _ => {
             return Some(failure(
-                id.unwrap_or(Value::Null),
+                id.echo(),
                 INVALID_REQUEST,
                 "expected a JSON-RPC 2.0 request with a method".to_owned(),
             ));
         }
     };
-    let Some(id) = id else {
-        if !method.starts_with("notifications/") {
-            let _ = writeln!(log, "refhaven mcp: ignored {method:?} sent without an id");
+    let id = match id {
+        Id::Valid(id) => id,
+        Id::Missing => {
+            if !method.starts_with("notifications/") {
+                let _ = writeln!(log, "refhaven mcp: ignored {method:?} sent without an id");
+            }
+            return None;
         }
-        return None;
+        Id::Invalid => {
+            return Some(failure(
+                Value::Null,
+                INVALID_REQUEST,
+                "a request id must be a string or an integer".to_owned(),
+            ));
+        }
     };
     let params = message.remove("params").unwrap_or_else(|| json!({}));
     Some(match dispatch(library, &method, params) {
