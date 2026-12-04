@@ -10,7 +10,7 @@ use image::{ImageFormat, Rgb, RgbImage};
 use refhaven_app::{AppState, WindowMode};
 use refhaven_core::{
     CanvasItem, CanvasItemKind, CanvasOp, CollectionId, Command, CommandOutcome, ItemId, Library,
-    MAX_IMAGE_BYTES, NoteColor, Radians, RefId,
+    MAX_IMAGE_BYTES, NoteColor, Radians, RefId, RefRecord,
 };
 use refhaven_scene::hit::frame_handles;
 use refhaven_scene::{
@@ -91,11 +91,16 @@ fn open_app(dir: &Path) -> Runtime<AppState> {
     let mut state = AppState::open(library, WindowMode::normal()).expect("open app");
     state.connect_images(Arc::new(|| {}));
     let mut rt = refhaven_app::runtime(state, VIEWPORT, Env::new(true, SCALE));
-    for image in rt.state.decoded_images() {
-        image.wait().expect("decode");
-    }
-    frames(&mut rt, 3);
+    settle_images(&mut rt);
     rt
+}
+
+/// Waits for every decode the board started, then draws the result.
+fn settle_images(rt: &mut Runtime<AppState>) {
+    for image in rt.state.decoded_images() {
+        let _ = image.wait();
+    }
+    frames(rt, 3);
 }
 
 fn create_collection(library: &mut Library, name: &str) -> CollectionId {
@@ -105,6 +110,10 @@ fn create_collection(library: &mut Library, name: &str) -> CollectionId {
         Ok(CommandOutcome::Collection(record)) => record.id,
         other => panic!("expected a collection, got {other:?}"),
     }
+}
+
+fn shown_texts(rt: &Runtime<AppState>) -> Vec<String> {
+    rt.elements().into_iter().filter_map(|e| e.text).collect()
 }
 
 fn toast_text(rt: &Runtime<AppState>) -> String {
@@ -306,11 +315,7 @@ fn six_decoded_references_paint_a_clean_arranged_board() {
     let (dir, inbox) = library_with_references(6);
     let mut rt = open_app(dir.path());
     assert_eq!(rt.state.decoded_images().count(), 6);
-    assert!(
-        rt.state
-            .decoded_images()
-            .all(|image| image.error().is_none())
-    );
+    assert!(rt.state.decoded_images().all(|image| image.wait().is_ok()));
 
     shortcut(&mut rt, 'a', false);
     assert_eq!(rt.state.scene().selection().len(), 6);
@@ -733,6 +738,33 @@ fn dropped_files_land_in_a_row_at_the_drop_point() {
     assert_eq!(names, ["ref-0.png", "ref-2.png", "ref-3.jpg"]);
 }
 
+/// A PNG of one flat color.
+fn flat_png(color: [u8; 3], width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Cursor::new(Vec::new());
+    RgbImage::from_pixel(width, height, Rgb(color))
+        .write_to(&mut bytes, ImageFormat::Png)
+        .expect("encode test image");
+    bytes.into_inner()
+}
+
+fn save_into(
+    library: &mut Library,
+    collection: CollectionId,
+    bytes: Vec<u8>,
+    name: &str,
+) -> RefRecord {
+    match library.apply(Command::SaveImage {
+        bytes,
+        name: name.to_owned(),
+        note: None,
+        source_url: None,
+        collection_id: Some(collection),
+    }) {
+        Ok(CommandOutcome::ImageSaved { record, .. }) => record,
+        other => panic!("expected a saved image, got {other:?}"),
+    }
+}
+
 fn ref_of(item: &CanvasItem) -> RefId {
     match item.kind {
         CanvasItemKind::Image { ref_id, .. } => ref_id,
@@ -928,4 +960,103 @@ fn a_file_over_the_size_limit_is_turned_away_unread_and_the_rest_land() {
     assert_eq!(toast_text(&rt), "Added 2 images · 1 over the 50 MB limit");
     assert_eq!(rt.state.scene().items().len(), 2);
     assert_eq!(sorted(stored(dir.path(), inbox)), scene_items(&rt));
+}
+
+#[test]
+fn decoded_images_follow_what_the_board_shows() {
+    let (dir, _inbox) = library_with_references(3);
+    let mut rt = open_app(dir.path());
+    type_text(&mut rt, "f");
+    assert_eq!(rt.state.decoded_images().count(), 3);
+
+    let (_, doomed) = images_by_name(&rt).remove(0);
+    let at = on_screen(&rt, doomed.center);
+    click(&mut rt, at);
+    key(&mut rt, Key::Delete, Mods::default());
+    assert!(rt.state.scene().item(doomed.id).is_none());
+    assert_eq!(
+        rt.state.decoded_images().count(),
+        2,
+        "a deleted image's pixels go"
+    );
+
+    shortcut(&mut rt, 'z', false);
+    settle_images(&mut rt);
+    assert_eq!(
+        rt.state.decoded_images().count(),
+        3,
+        "undo brings them back"
+    );
+    assert!(
+        rt.state
+            .image_for(ref_of(&doomed))
+            .is_some_and(|image| image.wait().is_ok())
+    );
+
+    click_key(&mut rt, "collections");
+    click_key(&mut rt, "collection-new");
+    type_text(&mut rt, "Empty");
+    key(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(
+        rt.state.decoded_images().count(),
+        0,
+        "another board lets go of this one's pixels"
+    );
+
+    click_key(&mut rt, "collections");
+    click_key(&mut rt, "collection-0");
+    settle_images(&mut rt);
+    assert_eq!(rt.state.decoded_images().count(), 3);
+}
+
+#[test]
+fn a_panorama_wider_than_8192_px_decodes_scaled_to_fit() {
+    let color = [40, 120, 200];
+    let dir = TempDir::new().expect("temp dir");
+    let mut library = Library::open(dir.path()).expect("open library");
+    let inbox = library.ensure_default_collection().expect("inbox").id;
+    save_into(
+        &mut library,
+        inbox,
+        flat_png(color, 9000, 300),
+        "panorama.png",
+    );
+    drop(library);
+
+    let mut rt = open_app(dir.path());
+    let decoded: Vec<_> = rt
+        .state
+        .decoded_images()
+        .map(|image| image.wait().map_err(|e| e.to_string()))
+        .collect();
+    let [Ok([width, height])] = decoded[..] else {
+        panic!("the panorama decodes: {decoded:?}");
+    };
+    assert_eq!(width, 8192, "scaled to the widest texture");
+    assert_eq!(height, 273, "keeping its shape");
+
+    type_text(&mut rt, "f");
+    let shot = Shot::take(&mut rt, "canvas_panorama.png");
+    let (_, item) = images_by_name(&rt).remove(0);
+    let got = shot.at(on_screen(&rt, item.center));
+    assert!(near(got, color, 14), "the panorama paints, got {got:?}");
+}
+
+#[test]
+fn an_image_that_wont_decode_says_so_apart_from_a_missing_one() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut library = Library::open(dir.path()).expect("open library");
+    let inbox = library.ensure_default_collection().expect("inbox").id;
+    let mut broken = reference_bytes(0);
+    broken.truncate(broken.len() / 2);
+    save_into(&mut library, inbox, broken, "broken.png");
+    let gone = save_into(&mut library, inbox, reference_bytes(2), "gone.png");
+    std::fs::remove_file(&gone.blob_path).expect("lose the original");
+    drop(library);
+
+    let mut rt = open_app(dir.path());
+    type_text(&mut rt, "f");
+    let texts = shown_texts(&rt);
+    assert!(texts.iter().any(|t| t == "Can't decode image"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Missing image"), "{texts:?}");
 }

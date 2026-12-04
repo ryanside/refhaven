@@ -3,7 +3,7 @@
 //! The scene engine owns every rule about items and gestures. This layer feeds it input, writes
 //! the deltas it returns to the library, and keeps the board's refs and pixels beside it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ use refhaven_scene::{
     PLACED_EDGE, PLACEMENT_GAP, Radians, RefId, SceneDelta, SceneInput, SceneMutation, SceneStore,
     ScreenPt, Size, WorldPt, fit_size, place_drop_row, screen_to_world,
 };
-use rune::{ClipboardContent, Image, ImageCache, TextEdit, Waker, WindowHandle};
+use rune::{ClipboardContent, Image, ImageCache, ImageLimits, TextEdit, Waker, WindowHandle};
 
 /// How long the camera rests before its position is written, in seconds.
 pub const CAMERA_SETTLE_SECS: f64 = 0.5;
@@ -26,6 +26,16 @@ pub const TOAST_SECS: f64 = 2.6;
 pub const DEFAULT_VIEWPORT: (f32, f32) = (1280.0, 800.0);
 /// The background opacities the overlay control steps through.
 pub const BACKGROUND_STEPS: [f32; 4] = [1.0, 0.85, 0.65, 0.45];
+
+/// The longest edge Rune draws a decoded image at. A larger original decodes scaled down to it,
+/// and stays byte-exact on disk.
+const MAX_DRAWN_SIDE: u32 = 8192;
+/// The largest original a scaled decode takes on: 65,535 px a side, about a gigapixel, and a
+/// gigabyte of working memory for formats that can't decode in strips. Past these an image shows
+/// as undecodable instead of stalling a decoder thread.
+const MAX_SOURCE_SIDE: u32 = 65_535;
+const MAX_SOURCE_PIXELS: u64 = 1 << 30;
+const MAX_SOURCE_ALLOC: u64 = 1 << 30;
 
 /// How the window sits on the desktop.
 #[derive(Clone, Default)]
@@ -152,7 +162,7 @@ impl AppState {
         self.images = ImageCache::new(waker);
         self.decoded.clear();
         self.ready_images = 0;
-        self.request_images();
+        self.sync_images();
     }
 
     pub fn library(&self) -> &Library {
@@ -214,9 +224,12 @@ impl AppState {
             collection_id: self.active,
             ops,
         });
-        if let Err(error) = result {
-            self.report("Couldn't save the board", &error);
-            self.reload_board();
+        match result {
+            Ok(_) => self.sync_images(),
+            Err(error) => {
+                self.report("Couldn't save the board", &error);
+                self.reload_board();
+            }
         }
     }
 
@@ -314,7 +327,6 @@ impl AppState {
         let delta = self.scene.add_items(items);
         self.persist_delta(delta);
         self.track_note_editing();
-        self.request_images();
     }
 
     /// Pastes the clipboard's image or image files at the middle of the view.
@@ -333,9 +345,10 @@ impl AppState {
         }
     }
 
-    /// Starts a decode for every image on the board that has none yet.
-    fn request_images(&mut self) {
-        let wanted: HashSet<BlobHash> = self
+    /// Keeps one decode for each image the board shows and no others: starts the missing ones
+    /// and drops the rest, whose pixels go with their last handle.
+    fn sync_images(&mut self) {
+        let shown: HashMap<BlobHash, &RefRecord> = self
             .scene
             .items()
             .values()
@@ -343,13 +356,13 @@ impl AppState {
                 CanvasItemKind::Image { ref_id, .. } => self.refs.get(&ref_id),
                 _ => None,
             })
-            .map(|record| record.blob.hash)
+            .map(|record| (record.blob.hash, record))
             .collect();
-        for hash in wanted {
-            if !self.decoded.contains_key(&hash) {
-                let image = self.images.file(self.library.blob_path(hash), 0.0, 1.0);
-                self.decoded.insert(hash, image);
-            }
+        self.decoded.retain(|hash, _| shown.contains_key(hash));
+        for (hash, record) in shown {
+            self.decoded
+                .entry(hash)
+                .or_insert_with(|| decode(&self.images, record));
         }
     }
 
@@ -399,7 +412,7 @@ impl AppState {
         self.scene.set_camera(snapshot.collection.camera);
         self.saved_camera = snapshot.collection.camera;
         self.camera_due = None;
-        self.request_images();
+        self.sync_images();
         Ok(())
     }
 
@@ -553,6 +566,19 @@ impl Drop for AppState {
     fn drop(&mut self) {
         self.flush();
     }
+}
+
+/// Starts decoding a stored original. One past `MAX_DRAWN_SIDE` decodes scaled to fit it.
+fn decode(images: &ImageCache, record: &RefRecord) -> Image {
+    let (width, height) = (record.blob.width, record.blob.height);
+    if width.max(height) <= MAX_DRAWN_SIDE {
+        return images.file(&record.blob_path, 0.0, 1.0);
+    }
+    let limits = ImageLimits::new()
+        .with_max_source_side(MAX_SOURCE_SIDE)
+        .with_max_source_pixels(MAX_SOURCE_PIXELS)
+        .with_max_source_alloc(MAX_SOURCE_ALLOC);
+    images.file_scaled_with_limits(&record.blob_path, MAX_DRAWN_SIDE as f32, 1.0, limits)
 }
 
 /// Reads an image file, turning one over the library's size limit away before reading it.

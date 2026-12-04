@@ -100,27 +100,23 @@ fn item_el(s: &AppState, item: &CanvasItem, camera: Camera) -> El {
 }
 
 fn image_el(base: El, image: Option<&Image>, w: f32, h: f32) -> El {
-    match image {
-        Some(image) if image.is_ready() && image.error().is_none() => {
-            base.pixels_fit(image.pixels(), SurfaceFit::Fit)
-        }
-        image => {
-            let label = if image.is_some_and(Image::is_ready) {
-                "Missing image"
-            } else {
-                "Loading"
-            };
-            let card = base
-                .fill(theme::card())
-                .border(1.0, theme::card_border())
-                .radius(4.0)
-                .center();
-            if w.min(h) >= 64.0 {
-                card.child(text(label).font(theme::LABEL).color(theme::text_muted()))
-            } else {
-                card
-            }
-        }
+    let label = match image {
+        Some(image) if image.is_ready() => match image.error() {
+            None => return base.pixels_fit(image.pixels(), SurfaceFit::Fit),
+            Some(_) if image.is_not_found() => "Missing image",
+            Some(_) => "Can't decode image",
+        },
+        _ => "Loading",
+    };
+    let card = base
+        .fill(theme::card())
+        .border(1.0, theme::card_border())
+        .radius(4.0)
+        .center();
+    if w.min(h) >= 64.0 {
+        card.child(text(label).font(theme::LABEL).color(theme::text_muted()))
+    } else {
+        card
     }
 }
 
