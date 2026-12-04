@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use directories::ProjectDirs;
 use refhaven_scene::{BlobHash, CollectionId, RefId};
 use rusqlite::types::Value;
-use rusqlite::{Connection, TransactionBehavior, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params_from_iter};
 
 use crate::blob::BlobStore;
 use crate::command::{Command, CommandOutcome, Execution, SavedImage};
@@ -110,8 +110,10 @@ impl Library {
         self.transact_ops(|execution| run(execution).map(|(value, op)| (value, vec![op])))
     }
 
-    /// Runs one write in a transaction and logs its ops in order, or changes nothing. A write
-    /// that fails also deletes the blobs it put on disk, though not when the commit itself fails.
+    /// Runs one write in a transaction and logs its ops in order, or changes nothing. On any
+    /// failure (including an auto-rollback or failed commit), newly written blob files are
+    /// discarded only after re-acquiring the write lock and confirming no `blobs` row references
+    /// them.
     pub(crate) fn transact_ops<T>(
         &mut self,
         run: impl FnOnce(&Execution<'_>) -> Result<(T, Vec<Op>), CoreError>,
@@ -133,18 +135,45 @@ impl Library {
             Ok(value)
         });
         let new_blobs = execution.new_blobs.into_inner();
-        match written {
-            Ok(value) => {
-                tx.commit()?;
-                Ok(value)
-            }
+        let outcome = match written {
+            Ok(value) => match tx.commit() {
+                Ok(()) => return Ok(value),
+                Err(error) => Err(CoreError::from(error)),
+            },
             Err(error) => {
-                // Every writer stores blobs inside its write transaction, and this one is still
-                // open, so no other writer can have reused these files.
-                for hash in new_blobs {
-                    self.blobs.discard(hash);
-                }
+                drop(tx);
                 Err(error)
+            }
+        };
+        self.discard_unreferenced_blobs(new_blobs);
+        outcome
+    }
+
+    fn discard_unreferenced_blobs(&mut self, hashes: Vec<BlobHash>) {
+        if hashes.is_empty() {
+            return;
+        }
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        let Ok(tx) = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+        else {
+            return;
+        };
+        for hash in hashes {
+            let unreferenced = matches!(
+                tx.query_row(
+                    "SELECT 1 FROM blobs WHERE hash = ?1",
+                    [hash.to_hex()],
+                    |_| Ok(()),
+                )
+                .optional(),
+                Ok(None)
+            );
+            if unreferenced {
+                self.blobs.discard(hash);
             }
         }
     }
@@ -271,4 +300,93 @@ fn now_ms() -> i64 {
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CommandOutcome;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+    use tempfile::TempDir;
+
+    fn png_bytes(color: [u8; 3]) -> Vec<u8> {
+        let image = RgbImage::from_pixel(4, 4, Rgb(color));
+        let mut bytes = Cursor::new(Vec::new());
+        image
+            .write_to(&mut bytes, ImageFormat::Png)
+            .expect("encode png");
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn failed_commit_discards_newly_written_blob() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut library = Library::open(dir.path()).expect("open library");
+        // Defer a foreign-key violation until COMMIT so run() and oplog::append() succeed,
+        // forcing tx.commit() itself to fail.
+        library
+            .conn
+            .execute_batch(
+                "CREATE TEMP TABLE commit_parent (id TEXT PRIMARY KEY);
+                 CREATE TEMP TABLE commit_blocker (
+                    missing_id TEXT REFERENCES commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TEMP TRIGGER fail_on_commit AFTER INSERT ON ops BEGIN
+                    INSERT INTO commit_blocker VALUES ('missing-parent');
+                 END;",
+            )
+            .expect("install commit failure trigger");
+
+        let bytes = png_bytes([210, 40, 40]);
+        let hash = crate::blob::Image::inspect(&bytes)
+            .expect("inspect")
+            .info()
+            .hash;
+        let result = library.apply(Command::SaveImage {
+            bytes,
+            name: "commit-fails.png".to_owned(),
+            note: None,
+            source_url: None,
+            collection_id: None,
+        });
+
+        assert!(result.is_err(), "deferred FK must fail at commit");
+        assert!(
+            !library.blob_path(hash).exists(),
+            "failed commit must not leave an unreferenced blob on disk"
+        );
+    }
+
+    #[test]
+    fn cleanup_keeps_blob_reused_by_another_committed_writer() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut first = Library::open(dir.path()).expect("open first");
+        let mut second = Library::open(dir.path()).expect("open second");
+
+        // Another writer commits the same bytes before the first writer's cleanup runs.
+        let bytes = png_bytes([40, 120, 220]);
+        let saved = second
+            .apply(Command::SaveImage {
+                bytes: bytes.clone(),
+                name: "reused.png".to_owned(),
+                note: None,
+                source_url: None,
+                collection_id: None,
+            })
+            .expect("second writer commits");
+        let hash = match saved {
+            CommandOutcome::ImageSaved { record, .. } => record.blob.hash,
+            other => panic!("expected Ref outcome, got {other:?}"),
+        };
+        assert!(first.blob_path(hash).exists());
+
+        // Simulating the first writer reaching cleanup after an early rollback must keep the blob.
+        first.discard_unreferenced_blobs(vec![hash]);
+        assert!(
+            first.blob_path(hash).exists(),
+            "cleanup must not delete a blob that another writer committed"
+        );
+        assert_eq!(second.read_blob(hash).expect("blob readable"), bytes);
+    }
 }

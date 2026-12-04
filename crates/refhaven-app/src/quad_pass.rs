@@ -120,9 +120,12 @@ struct Quad {
     /// The cosine and sine of the box's turn.
     turn: [f32; 2],
     opacity: f32,
-    /// 1 to draw in grayscale, 0 in color.
-    grayscale: f32,
+    /// Bit 0 (1): grayscale. Bit 1 (2): sample mip 0 (live crop preview over whole image).
+    flags: f32,
 }
+
+const FLAG_GRAYSCALE: u32 = 1;
+const FLAG_SAMPLE_MIP0: u32 = 2;
 
 /// Where a slot sits in the pass it draws into, and how that pass wants its colors.
 #[repr(C)]
@@ -157,10 +160,17 @@ fn push_quads(
     else {
         return;
     };
-    let quad = |frame: Obb, [u0, v0, u1, v1]: [f32; 4], opacity: f32| {
+    let quad = |frame: Obb, [u0, v0, u1, v1]: [f32; 4], opacity: f32, sample_mip0: bool| {
         let center = world_to_screen(camera, frame.center);
         let (sin, cos) = frame.rotation.0.sin_cos();
         let (u, v) = (ends(u0, u1, flip_x), ends(v0, v1, flip_y));
+        let mut flags = 0u32;
+        if grayscale {
+            flags |= FLAG_GRAYSCALE;
+        }
+        if sample_mip0 {
+            flags |= FLAG_SAMPLE_MIP0;
+        }
         Quad {
             center: [center.x, center.y],
             half: [
@@ -170,13 +180,14 @@ fn push_quads(
             uv: [u.0, v.0, u.1, v.1],
             turn: [cos as f32, sin as f32],
             opacity,
-            grayscale: f32::from(u8::from(grayscale)),
+            flags: flags as f32,
         }
     };
     if cropping && let Some(whole) = uncropped_world_box(item) {
-        quads.push(quad(whole, WHOLE, opacity * GHOST_OPACITY));
+        quads.push(quad(whole, WHOLE, opacity * GHOST_OPACITY, false));
     }
-    quads.push(quad(item.obb(), shows, opacity));
+    let live_crop_preview = cropping && shows != WHOLE;
+    quads.push(quad(item.obb(), shows, opacity, live_crop_preview));
 }
 
 /// Where a span of the source starts and ends across its box: backwards when flipped.
@@ -248,9 +259,13 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
     let low = min(in.bounds.xy, in.bounds.zw) + texel;
     let high = max(in.bounds.xy, in.bounds.zw) - texel;
     let uv = clamp(in.uv, min(low, high), max(low, high));
-    // The texture gives linear light, premultiplied.
-    var color = textureSampleGrad(image, filtering, uv, dpdx(in.uv), dpdy(in.uv));
-    if in.look.y > 0.5 {
+    // The texture gives linear light, premultiplied. Live crop previews sample a sub-rect of the
+    // whole-image texture, so they read mip 0 to keep coarser mips from mixing outside pixels in.
+    let flags = u32(in.look.y + 0.5);
+    let sampled_mip = textureSampleGrad(image, filtering, uv, dpdx(in.uv), dpdy(in.uv));
+    let sampled_base = textureSampleLevel(image, filtering, uv, 0.0);
+    var color = select(sampled_mip, sampled_base, (flags & 2u) != 0u);
+    if (flags & 1u) != 0u {
         color = vec4<f32>(vec3<f32>(dot(color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722))), color.a);
     }
     let inside = in.extent - abs(in.local) + 0.5;
@@ -637,5 +652,179 @@ impl Compositor<AppState> for QuadCompositor {
 
     fn draws_own(&self) -> bool {
         self.drew
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::WindowMode;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use refhaven_core::{CanvasOp, Command, CommandOutcome, Library, NormalizedRect};
+    use refhaven_scene::{
+        Command as SceneCommand, ItemId, MIN_ZOOM, Radians, SceneInput, WorldPt, world_to_screen,
+    };
+    use rune::compose::Frame;
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+    use rune::{Cx, Env, Runtime, el};
+    use std::io::Cursor;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    const PURE_RED: [u8; 3] = [255, 0, 0];
+    const PURE_BLUE: [u8; 3] = [0, 0, 255];
+
+    fn images_only(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+        let visible = s.scene().visible_items(CULL_MARGIN_PX);
+        let mut root = el().w_full().h_full();
+        for (index, layer) in layers(s, &visible).into_iter().enumerate() {
+            if let Layer::Images(run) = layer {
+                root = root.child(slot(index, run));
+            }
+        }
+        root
+    }
+
+    #[test]
+    fn a_live_crop_preview_shrunk_to_a_few_pixels_shows_nothing_of_what_it_cut_away() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut library = Library::open(dir.path()).expect("open library");
+        let inbox = library.ensure_default_collection().expect("inbox").id;
+        let halves = RgbImage::from_fn(512, 256, |x, _| {
+            Rgb(if x < 256 { PURE_RED } else { PURE_BLUE })
+        });
+        let mut bytes = Cursor::new(Vec::new());
+        halves
+            .write_to(&mut bytes, ImageFormat::Png)
+            .expect("encode test image");
+        let ref_id = match library
+            .apply(Command::SaveImage {
+                bytes: bytes.into_inner(),
+                name: "halves.png".to_owned(),
+                note: None,
+                source_url: None,
+                collection_id: Some(inbox),
+            })
+            .expect("save image")
+        {
+            CommandOutcome::ImageSaved { record, .. } => record.id,
+            other => panic!("expected Ref, got {other:?}"),
+        };
+        let whole = library
+            .load_canvas(inbox)
+            .expect("load canvas")
+            .items
+            .remove(0);
+
+        let scale = 2.0f32;
+        let viewport = (640.0f32, 480.0f32);
+        let size = ((viewport.0 * scale) as u32, (viewport.1 * scale) as u32);
+        let camera = Camera {
+            origin: WorldPt::new(0.0, 0.0),
+            zoom: MIN_ZOOM,
+        };
+        let pixel = 1.0 / (MIN_ZOOM * f64::from(scale));
+        let red_half = NormalizedRect::new(0.0, 0.0, 0.5, 1.0).expect("crop");
+
+        let mut compositor = QuadCompositor::default();
+        let gpu = Gpu::try_with_features(Gpu::instance(), None, compositor.features())
+            .expect("a GPU to draw on");
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let target = Offscreen::new(&gpu.device, size.0, size.1);
+
+        for wide in [1u32, 2, 3, 5, 7] {
+            let side = f64::from(wide) * pixel;
+            let item = CanvasItem {
+                id: ItemId::new(),
+                parent: None,
+                center: WorldPt::new(200.0 * pixel + side / 2.0, 200.0 * pixel + side / 2.0),
+                width: side,
+                height: side,
+                rotation: Radians(0.0),
+                z: whole.z.clone(),
+                kind: CanvasItemKind::Image {
+                    ref_id,
+                    crop: Some(red_half),
+                    flip_x: false,
+                    flip_y: false,
+                    grayscale: false,
+                    opacity: 1.0,
+                },
+            };
+            library
+                .apply(Command::ApplyCanvas {
+                    collection_id: inbox,
+                    ops: library
+                        .load_canvas(inbox)
+                        .expect("load canvas")
+                        .items
+                        .into_iter()
+                        .map(|old| CanvasOp::Remove(old.id))
+                        .chain(std::iter::once(CanvasOp::Upsert(item.clone())))
+                        .collect(),
+                })
+                .expect("place single cropped item");
+            library
+                .apply(Command::SaveCamera {
+                    collection_id: inbox,
+                    camera,
+                })
+                .expect("save camera");
+
+            let opened = Library::open(dir.path()).expect("reopen library");
+            let mut state = AppState::open(opened, WindowMode::normal()).expect("open app");
+            state.connect_images(Arc::new(|| {}));
+            for image in state.decoded_images() {
+                let _ = image.wait();
+            }
+            state.dispatch(SceneInput::Command(SceneCommand::SelectAll));
+            state.dispatch(SceneInput::Command(SceneCommand::EnterCrop));
+            assert!(matches!(
+                state.scene().interaction(),
+                Interaction::Cropping { id, .. } if *id == item.id
+            ));
+
+            let mut rt = Runtime::new(state, images_only, viewport, Env::new(true, scale));
+            rt.frame(1.0 / 60.0);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            compositor.render(&mut Frame {
+                device: &gpu.device,
+                queue: &gpu.queue,
+                encoder: &mut encoder,
+                target: &target.view,
+                format: OFFSCREEN_FORMAT,
+                size,
+                dt: 1.0 / 60.0,
+                update_ms: 0.0,
+                rt: &mut rt,
+                ui: &mut renderer,
+            });
+            target.copy(&mut encoder);
+            renderer.submit(&gpu.queue, encoder);
+            let rgba = target.read(&gpu.device);
+
+            let top_left = world_to_screen(
+                camera,
+                WorldPt::new(
+                    item.center.x - item.width / 2.0,
+                    item.center.y - item.height / 2.0,
+                ),
+            );
+            for (x, y) in (0..wide).flat_map(|x| (0..wide).map(move |y| (x, y))) {
+                let px = (top_left.x * scale + x as f32 + 0.5).floor() as u32;
+                let py = (top_left.y * scale + y as f32 + 0.5).floor() as u32;
+                let offset = ((py * size.0 + px) * 4) as usize;
+                let rgb = [rgba[offset], rgba[offset + 1], rgba[offset + 2]];
+                assert_eq!(
+                    rgb, PURE_RED,
+                    "live crop preview pixel ({x}, {y}) at {wide} px wide must stay pure red"
+                );
+            }
+            assert_eq!(
+                compositor.textures(),
+                1,
+                "live crop preview reuses the whole-image texture without allocating crop textures"
+            );
+        }
     }
 }
