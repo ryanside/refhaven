@@ -1725,6 +1725,7 @@ fn cropping_by_a_handle_trims_the_image_where_it_stands() {
     drag(&mut rt, south, middle);
     assert!(crop_of(&scene_item(&rt, whole.id)).is_some());
     click_key(&mut rt, "crop-reset");
+    assert!(is_cropping(&rt), "Reset keeps cropping");
     let reset = scene_item(&rt, whole.id);
     assert_eq!(crop_of(&reset), None);
     assert!((reset.width - whole.width).abs() < 1e-6 && (reset.height - whole.height).abs() < 1e-6);
@@ -1747,6 +1748,23 @@ fn cropping_by_a_handle_trims_the_image_where_it_stands() {
         assert_eq!(scene_item(&rt, whole.id), reset, "{leave} drops the crop");
         assert_eq!(stored_item(dir.path(), inbox, whole.id), reset);
     }
+
+    // Resetting an already-cropped image then clicking Cancel leaves the stored crop intact.
+    click_key(&mut rt, "sel-crop");
+    let south = handle_on_screen(&rt, &reset, ResizeHandle::S);
+    let middle = on_screen(&rt, reset.center);
+    drag(&mut rt, south, middle);
+    key(&mut rt, Key::Enter, Mods::default());
+    let cropped = stored_item(dir.path(), inbox, whole.id);
+    assert!(crop_of(&cropped).is_some());
+    click_key(&mut rt, "sel-crop");
+    click_key(&mut rt, "crop-reset");
+    assert!(is_cropping(&rt), "Reset keeps cropping");
+    assert_eq!(crop_of(&scene_item(&rt, whole.id)), None);
+    click_key(&mut rt, "crop-cancel");
+    assert!(!is_cropping(&rt));
+    assert_eq!(scene_item(&rt, whole.id), cropped);
+    assert_eq!(stored_item(dir.path(), inbox, whole.id), cropped);
 }
 
 #[test]
