@@ -1,11 +1,11 @@
 //! The little chrome there is: a floating pill top-left, a selection bar that shows only while
 //! something is selected, a status toast, and hints for an empty board or a file drag.
 
-use refhaven_scene::{ArrangeMode, CanvasItemKind, Command, NoteColor};
+use refhaven_scene::{ArrangeMode, CanvasItemKind, Command, FlipAxis, Interaction, NoteColor};
 use rune::{Color, Cursor, Cx, El, TextEdit, Tx, col, el, row, text, text_input};
 
 use crate::app::AppState;
-use crate::canvas::{command, open_image_picker};
+use crate::canvas::{command, open_image_picker, open_pur_picker, reset_crop};
 use crate::theme;
 
 const PILL_H: f32 = 32.0;
@@ -204,31 +204,47 @@ fn collections_menu(s: &AppState) -> El {
                 s.create_collection(&name);
                 tx.instant();
             }),
-        None => row()
-            .key("collection-new")
-            .role("menuitem")
-            .label("New collection")
-            .h(28.0)
-            .px(8.0)
-            .items_center()
-            .radius(6.0)
-            .hover(theme::CHROME_HOVER)
-            .cursor(Cursor::Pointer)
-            .on_press_tx(|s: &mut AppState, tx| {
-                s.ui.new_collection = Some(TextEdit::new(""));
-                tx.focus_when_shown("collection-name", false);
-            })
-            .child(
-                text("New collection…")
-                    .font(theme::LABEL)
-                    .color(theme::text()),
-            ),
+        None => menu_action("collection-new", "New collection", |s, tx| {
+            s.ui.new_collection = Some(TextEdit::new(""));
+            tx.focus_when_shown("collection-name", false);
+        }),
     };
     menu.child(creator)
+        .child(menu_action("import-pur", "Import .pur", |s, tx| {
+            s.ui.collections_menu_open = false;
+            open_pur_picker(tx);
+        }))
+}
+
+/// A row of the collections menu that starts something, where the others name a collection.
+fn menu_action(
+    key: &'static str,
+    label: &'static str,
+    on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("menuitem")
+        .label(label)
+        .h(28.0)
+        .px(8.0)
+        .items_center()
+        .radius(6.0)
+        .hover(theme::CHROME_HOVER)
+        .cursor(Cursor::Pointer)
+        .on_press_tx(on_press)
+        .child(
+            text(format!("{label}…"))
+                .font(theme::LABEL)
+                .color(theme::text()),
+        )
 }
 
 fn selection_bar(s: &AppState) -> Option<El> {
     let scene = s.scene();
+    if matches!(scene.interaction(), Interaction::Cropping { .. }) {
+        return Some(crop_bar());
+    }
     if scene.selection().is_empty() {
         return None;
     }
@@ -244,6 +260,13 @@ fn selection_bar(s: &AppState) -> Option<El> {
     let any_note = selected
         .iter()
         .any(|item| matches!(item.kind, CanvasItemKind::Note { .. }));
+    let images = selected
+        .iter()
+        .filter(|item| matches!(item.kind, CanvasItemKind::Image { .. }))
+        .count();
+    let any_cropped = selected
+        .iter()
+        .any(|item| matches!(item.kind, CanvasItemKind::Image { crop: Some(_), .. }));
     let mut bar = pill()
         .key("selection-bar")
         .child(button("sel-front", "Front", |s, tx| {
@@ -266,6 +289,27 @@ fn selection_bar(s: &AppState) -> Option<El> {
             command(s, Command::Arrange(ArrangeMode::Optimal), tx)
         }));
     }
+    if images > 0 {
+        bar = bar
+            .child(divider())
+            .child(button("sel-flip-h", "Flip H", |s, tx| {
+                command(s, Command::Flip(FlipAxis::Horizontal), tx)
+            }))
+            .child(button("sel-flip-v", "Flip V", |s, tx| {
+                command(s, Command::Flip(FlipAxis::Vertical), tx)
+            }))
+            .child(button("sel-gray", "Gray", |s, tx| {
+                command(s, Command::ToggleGrayscale, tx)
+            }));
+    }
+    if images == 1 {
+        bar = bar.child(button("sel-crop", "Crop", |s, tx| {
+            command(s, Command::EnterCrop, tx)
+        }));
+    }
+    if any_cropped {
+        bar = bar.child(button("sel-reset-crop", "Reset crop", reset_crop));
+    }
     if any_note {
         bar = bar.child(divider());
         for color in NoteColor::ALL {
@@ -286,6 +330,19 @@ fn selection_bar(s: &AppState) -> Option<El> {
             .child(text("Delete").font(theme::LABEL).color(theme::danger())),
     );
     Some(bar)
+}
+
+/// The bar while an image is cropped, in place of the selection's.
+fn crop_bar() -> El {
+    pill()
+        .key("crop-bar")
+        .child(button("crop-done", "Done", |s, tx| {
+            command(s, Command::CommitCrop, tx)
+        }))
+        .child(button("crop-reset", "Reset", reset_crop))
+        .child(button("crop-cancel", "Cancel", |s, tx| {
+            command(s, Command::Cancel, tx)
+        }))
 }
 
 fn swatch(color: NoteColor) -> El {
@@ -326,7 +383,7 @@ fn empty_hint(width: f32, height: f32) -> El {
         .items_center()
         .gap(6.0)
         .child(
-            text("Drop images here")
+            text("Drop images or a PureRef board here")
                 .font(theme::HINT)
                 .color(theme::text()),
         )
