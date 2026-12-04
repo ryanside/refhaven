@@ -342,15 +342,6 @@ pub(crate) fn command(s: &mut AppState, command: Command, tx: &mut Tx) {
     send(s, SceneInput::Command(command), tx);
 }
 
-/// Shows the selected images whole again. One being cropped stays in crop mode, to crop afresh.
-pub(crate) fn reset_crop(s: &mut AppState, tx: &mut Tx) {
-    let cropping = matches!(s.scene().interaction(), Interaction::Cropping { .. });
-    command(s, Command::ResetCrop, tx);
-    if cropping {
-        command(s, Command::EnterCrop, tx);
-    }
-}
-
 fn modifiers(mods: Mods, space: bool) -> Modifiers {
     Modifiers {
         shift: mods.shift,
@@ -544,7 +535,7 @@ fn plain_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "h" => command(s, Command::Flip(FlipAxis::Horizontal), tx),
             "v" => command(s, Command::Flip(FlipAxis::Vertical), tx),
             "g" if ev.mods.alt => command(s, Command::ToggleGrayscale, tx),
-            "c" if ev.mods.shift => reset_crop(s, tx),
+            "c" if ev.mods.shift => command(s, Command::ResetCrop, tx),
             "c" => command(s, Command::EnterCrop, tx),
             "i" if s.inspect_selected() => tx.instant(),
             _ => return false,

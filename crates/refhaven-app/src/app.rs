@@ -20,7 +20,9 @@ use refhaven_scene::{
 };
 use rune::{ClipboardContent, Image, ImageCache, ImageLimits, TextEdit, Waker, WindowHandle};
 
+use crate::animation::{Frame, Playback};
 use crate::gallery::Gallery;
+use crate::quad_pass::CULL_MARGIN_PX;
 use crate::viewer::Viewer;
 
 mod views;
@@ -143,6 +145,8 @@ pub struct AppState {
     scene: SceneStore,
     images: ImageCache,
     decoded: HashMap<BlobHash, Image>,
+    /// The animated board images in view, each at the frame it shows now.
+    playback: Playback,
     /// How many of the images on show, on the board, in the gallery and in the viewer, the view
     /// last drew as ready.
     ready_images: usize,
@@ -177,6 +181,7 @@ impl AppState {
             scene,
             images: ImageCache::new(Arc::new(|| {})),
             decoded: HashMap::new(),
+            playback: Playback::default(),
             ready_images: 0,
             saved_camera: first.camera,
             camera_due: None,
@@ -235,9 +240,10 @@ impl AppState {
         Some((hash, self.decoded.get(&hash)?))
     }
 
-    /// Whether the board shows an image of this blob.
-    pub(crate) fn shows(&self, hash: &BlobHash) -> bool {
-        self.decoded.contains_key(hash)
+    /// The frame the board's animated image of `blob` shows now. `None` for a still, and for an
+    /// animation out of view.
+    pub(crate) fn frame(&self, blob: &BlobHash) -> Option<&Frame> {
+        self.playback.frame(blob)
     }
 
     pub fn decoded_images(&self) -> impl Iterator<Item = &Image> {
@@ -482,30 +488,34 @@ impl AppState {
         self.show(next);
     }
 
-    /// Saves what is still only in memory: the note being typed, a view that hasn't settled,
-    /// and the viewer's edited fields. The window's close and quit hooks run it, and so does
-    /// dropping the state.
-    /// Returns `false` if saving the active note draft failed (leaving the draft intact to retry).
+    /// Saves what is still only in memory: the viewer's edited fields, the note being typed or
+    /// the crop being made, and a view that hasn't settled. The window's close and quit hooks
+    /// run it, and so does dropping the state.
+    /// Returns `false` if the library refused a field, the note or the crop, each of which stays
+    /// as it was to save again.
     pub fn flush(&mut self) -> bool {
-        self.save_viewer_fields();
+        let fields_saved = self.save_viewer_fields();
         if !self.board_loaded {
-            return true;
+            return fields_saved;
         }
-        let note_saved = self.flush_editing_note();
+        let edit_saved = self.flush_edit();
         self.save_camera();
-        note_saved
+        fields_saved && edit_saved
     }
 
-    /// Writes the active note draft (and any group dissolution from emptying a grouped note) to
-    /// SQLite before mutating `self.scene`. If SQLite refuses the write, the scene, editor, and
-    /// draft stay intact so a later flush can retry.
-    fn flush_editing_note(&mut self) -> bool {
-        if self.ui.editing_note.is_none() {
-            return true;
-        }
+    /// Writes the note being typed or the crop being made to SQLite, with whatever else ending
+    /// the edit changes, as emptying a grouped note dissolves its group, before `self.scene`
+    /// takes the change. If SQLite refuses the write, the scene, the editor and the draft stay
+    /// intact so a later flush can retry.
+    fn flush_edit(&mut self) -> bool {
+        let commit = match self.scene.interaction() {
+            Interaction::EditingNote { .. } => SceneCommand::CommitNote,
+            Interaction::Cropping { .. } => SceneCommand::CommitCrop,
+            _ => return true,
+        };
         self.sync_note_draft();
         let mut next = self.scene.clone();
-        let output = next.handle(SceneInput::Command(SceneCommand::CommitNote));
+        let output = next.handle(SceneInput::Command(commit));
         if !output.delta.is_empty() {
             let ops = self.canvas_ops_from_delta(output.delta);
             if let Err(error) = self.library.apply(LibraryCommand::ApplyCanvas {
@@ -744,7 +754,31 @@ impl AppState {
             self.ready_images = ready;
             changed = true;
         }
+
+        let (new_frame, next_frame) = self.play_animations(now);
+        changed |= new_frame;
+        if let Some(due) = next_frame {
+            wake_at(due);
+        }
         (changed, wake)
+    }
+
+    /// Plays the animated images the board has in view up to `now`. Returns whether any shows a
+    /// new frame, and when the next frame of any is due.
+    fn play_animations(&mut self, now: f64) -> (bool, Option<f64>) {
+        let mut in_view = Vec::new();
+        // Most boards have no animation, and skip the search for the ones in view.
+        if self.view == ViewMode::Canvas && self.decoded.values().any(Image::is_animated) {
+            for item in self.scene.visible_items(CULL_MARGIN_PX) {
+                if let CanvasItemKind::Image { ref_id, .. } = item.kind
+                    && let Some((blob, image)) = self.blob_for(ref_id)
+                    && image.is_animated()
+                {
+                    in_view.push((blob, image.clone()));
+                }
+            }
+        }
+        self.playback.advance(now, &in_view)
     }
 
     /// Copies the note field's text into the note being edited. Returns whether it changed.

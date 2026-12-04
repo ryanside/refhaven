@@ -7,7 +7,8 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use image::{ImageFormat, Rgb, RgbImage};
+use image::codecs::gif::{GifEncoder, Repeat};
+use image::{Delay, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use refhaven_app::{AppState, QuadCompositor, ReleaseShortcut, WindowMode};
 use refhaven_core::{
     Camera, CanvasItem, CanvasItemKind, CanvasOp, CollectionId, Command, CommandOutcome, ItemId,
@@ -15,8 +16,8 @@ use refhaven_core::{
 };
 use refhaven_scene::hit::frame_handles;
 use refhaven_scene::{
-    FrameHandle, Interaction, NormalizedRect, PLACED_EDGE, PLACEMENT_GAP, ResizeHandle, ScreenPt,
-    WorldPt, WorldRect, item_aabb, key_after, screen_to_world, world_to_screen,
+    FrameHandle, Interaction, MIN_ZOOM, NormalizedRect, PLACED_EDGE, PLACEMENT_GAP, ResizeHandle,
+    ScreenPt, WorldPt, WorldRect, item_aabb, key_after, screen_to_world, world_to_screen,
 };
 use rune::compose::{Compositor, Frame};
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
@@ -299,6 +300,18 @@ impl Screen {
         self.renderer.submit(&self.gpu.queue, encoder);
         self.target.read(&self.gpu.device)
     }
+
+    /// Draws a frame and saves it to `target/test-artifacts` as `name`.
+    fn shot(&mut self, rt: &mut Runtime<AppState>, name: &str) -> Shot {
+        let rgba = self.draw(rt);
+        let (width, height) = Self::SIZE;
+        write_png(&artifacts_dir().join(name), width, height, &rgba).expect("write proof png");
+        Shot {
+            rgba,
+            width,
+            height,
+        }
+    }
 }
 
 /// A frame of the app drawn by the GPU offscreen, as RGBA rows, saved to `target/test-artifacts`.
@@ -309,16 +322,9 @@ struct Shot {
 }
 
 impl Shot {
+    /// A frame drawn by a GPU of its own.
     fn take(rt: &mut Runtime<AppState>, name: &str) -> Self {
-        let rgba = Screen::new(rt).draw(rt);
-        let (width, height) = Screen::SIZE;
-        let path = artifacts_dir().join(name);
-        write_png(&path, width, height, &rgba).expect("write proof png");
-        Self {
-            rgba,
-            width,
-            height,
-        }
+        Screen::new(rt).shot(rt, name)
     }
 
     /// The pixel under a point in window points.
@@ -1712,20 +1718,18 @@ fn cropping_by_a_handle_trims_the_image_where_it_stands() {
     assert!((reset.width - whole.width).abs() < 1e-6 && (reset.height - whole.height).abs() < 1e-6);
     assert_eq!(stored_item(dir.path(), inbox, whole.id), reset);
 
-    // The bar's Reset shows a half-cropped image whole and keeps cropping. Cancel then has
-    // nothing to put back.
+    // The bar's Reset shows a half-cropped image whole, and that is what saving the crop stores.
     click_key(&mut rt, "sel-crop");
     let south = handle_on_screen(&rt, &reset, ResizeHandle::S);
     let middle = on_screen(&rt, reset.center);
     drag(&mut rt, south, middle);
     assert!(crop_of(&scene_item(&rt, whole.id)).is_some());
     click_key(&mut rt, "crop-reset");
-    assert!(is_cropping(&rt), "Reset keeps cropping");
     let reset = scene_item(&rt, whole.id);
     assert_eq!(crop_of(&reset), None);
     assert!((reset.width - whole.width).abs() < 1e-6 && (reset.height - whole.height).abs() < 1e-6);
-    click_key(&mut rt, "crop-done");
-    assert!(!is_cropping(&rt), "Done leaves crop mode");
+    key(&mut rt, Key::Enter, Mods::default());
+    assert!(!is_cropping(&rt), "Enter leaves crop mode");
     assert_eq!(stored_item(dir.path(), inbox, whole.id), reset);
 
     // Escape and the bar's Cancel both leave crop mode with the image as it was.
@@ -1743,6 +1747,60 @@ fn cropping_by_a_handle_trims_the_image_where_it_stands() {
         assert_eq!(scene_item(&rt, whole.id), reset, "{leave} drops the crop");
         assert_eq!(stored_item(dir.path(), inbox, whole.id), reset);
     }
+}
+
+#[test]
+fn a_crop_left_open_is_saved_on_leaving_the_board_and_on_closing() {
+    let (dir, inbox) = library_with_quarters();
+    let mut rt = open_app(dir.path());
+    type_text(&mut rt, "f");
+    let whole = images_by_name(&rt).remove(0).1;
+    let middle = on_screen(&rt, whole.center);
+    let east = handle_on_screen(&rt, &whole, ResizeHandle::E);
+    // Cuts the right half away and leaves the crop open.
+    let crop_open = |rt: &mut Runtime<AppState>| {
+        click(rt, middle);
+        type_text(rt, "c");
+        drag(rt, east, middle);
+        assert!(is_cropping(rt));
+        assert_eq!(
+            stored_item(dir.path(), inbox, whole.id),
+            whole,
+            "an open crop is unsaved"
+        );
+    };
+
+    crop_open(&mut rt);
+    click_key(&mut rt, "view-gallery");
+    let cropped = stored_item(dir.path(), inbox, whole.id);
+    let crop = crop_of(&cropped).expect("leaving the board saves the crop");
+    assert!(
+        crop.x == 0.0 && crop.y == 0.0 && (crop.w - 0.5).abs() < 1e-3 && crop.h == 1.0,
+        "the left half is kept: {crop:?}"
+    );
+
+    click_key(&mut rt, "view-canvas");
+    assert!(!is_cropping(&rt), "the crop is closed");
+    assert_eq!(
+        scene_item(&rt, whole.id),
+        cropped,
+        "the board shows what was saved"
+    );
+    shortcut(&mut rt, 'z', false);
+    assert_eq!(
+        scene_item(&rt, whole.id),
+        whole,
+        "the crop is one undo step"
+    );
+    assert_eq!(stored_item(dir.path(), inbox, whole.id), whole);
+
+    crop_open(&mut rt);
+    drop(rt);
+    assert_eq!(
+        stored_item(dir.path(), inbox, whole.id),
+        cropped,
+        "closing saves the crop too"
+    );
 }
 
 #[test]
@@ -1918,6 +1976,159 @@ fn turned_flipped_gray_cropped_and_faded_images_each_paint_true() {
         quarters(&rt, &shot, faded),
         QUARTERS.map(|color| mix(BACKDROP, color, 0.5)),
         "faded",
+    );
+}
+
+const PURE_RED: [u8; 3] = [255, 0, 0];
+const PURE_BLUE: [u8; 3] = [0, 0, 255];
+
+#[test]
+fn a_crop_shrunk_to_a_few_pixels_shows_nothing_of_what_it_cut_away() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut library = Library::open(dir.path()).expect("open library");
+    let inbox = library.ensure_default_collection().expect("inbox").id;
+    let halves = RgbImage::from_fn(512, 256, |x, _| {
+        Rgb(if x < 256 { PURE_RED } else { PURE_BLUE })
+    });
+    let mut bytes = Cursor::new(Vec::new());
+    halves
+        .write_to(&mut bytes, ImageFormat::Png)
+        .expect("encode test image");
+    save_into(&mut library, inbox, bytes.into_inner(), "halves.png");
+    let whole = stored(dir.path(), inbox).remove(0);
+
+    // The red half alone, a few pixels wide at the furthest zoom out, each on whole pixels. At 1
+    // and 2 pixels a sample lands on the middle of a texel of some smaller level. At the other
+    // widths it lands between two, where a level made from the whole picture has blue.
+    let widths = [1u32, 2, 3, 5, 7];
+    let camera = Camera {
+        origin: WorldPt::new(0.0, 0.0),
+        zoom: MIN_ZOOM,
+    };
+    let pixel = 1.0 / (MIN_ZOOM * f64::from(SCALE));
+    let red_half = NormalizedRect::new(0.0, 0.0, 0.5, 1.0).expect("a crop");
+    let mut z = whole.z.clone();
+    let mut crops = Vec::new();
+    for wide in widths {
+        let side = f64::from(wide) * pixel;
+        let left = (1200.0 + f64::from(wide) * 20.0) * pixel;
+        z = key_after(Some(&z)).expect("a key above");
+        crops.push(CanvasItem {
+            id: ItemId::new(),
+            parent: None,
+            center: WorldPt::new(left + side / 2.0, 800.0 * pixel + side / 2.0),
+            width: side,
+            height: side,
+            rotation: Radians(0.0),
+            z: z.clone(),
+            kind: CanvasItemKind::Image {
+                ref_id: ref_of(&whole),
+                crop: Some(red_half),
+                flip_x: false,
+                flip_y: false,
+                grayscale: false,
+                opacity: 1.0,
+            },
+        });
+    }
+    let placed = crops.iter().cloned().map(CanvasOp::Upsert);
+    library
+        .apply(Command::ApplyCanvas {
+            collection_id: inbox,
+            ops: std::iter::once(CanvasOp::Remove(whole.id))
+                .chain(placed)
+                .collect(),
+        })
+        .expect("place the crops");
+    library
+        .apply(Command::SaveCamera {
+            collection_id: inbox,
+            camera,
+        })
+        .expect("zoom out");
+    drop(library);
+
+    let mut rt = open_app(dir.path());
+    assert_eq!(rt.state.scene().camera(), camera);
+    let mut screen = Screen::new(&mut rt);
+    let shot = screen.shot(&mut rt, "canvas_crop_shrunk.png");
+    for (wide, crop) in widths.into_iter().zip(&crops) {
+        let corner = on_screen(&rt, point_in(crop, -1.0, -1.0));
+        for (x, y) in (0..wide).flat_map(|x| (0..wide).map(move |y| (x, y))) {
+            let at = ScreenPt::new(
+                corner.x + (x as f32 + 0.5) / SCALE,
+                corner.y + (y as f32 + 0.5) / SCALE,
+            );
+            assert_eq!(
+                shot.at(at),
+                PURE_RED,
+                "pixel ({x}, {y}) of the crop {wide} px wide"
+            );
+        }
+    }
+    assert_eq!(
+        screen.compositor.textures(),
+        1,
+        "the crops share one texture"
+    );
+
+    // Shown whole again, they share the picture's own texture, and the crop's goes.
+    shortcut(&mut rt, 'a', false);
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    key(&mut rt, Key::Text("C".into()), shift);
+    assert!(scene_items(&rt).iter().all(|item| crop_of(item).is_none()));
+    screen.draw(&mut rt);
+    assert_eq!(screen.compositor.textures(), 1);
+}
+
+/// A GIF that shows each of `colors` for a second, over and over.
+fn flashing_gif(colors: &[[u8; 3]]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = GifEncoder::new(&mut bytes);
+    encoder.set_repeat(Repeat::Infinite).expect("loop forever");
+    for [r, g, b] in colors {
+        let picture = RgbaImage::from_pixel(96, 64, Rgba([*r, *g, *b, 255]));
+        let shown = Delay::from_numer_denom_ms(1000, 1);
+        encoder
+            .encode_frame(image::Frame::from_parts(picture, 0, 0, shown))
+            .expect("encode a frame");
+    }
+    drop(encoder);
+    bytes
+}
+
+#[test]
+fn an_animated_gif_plays_on_the_board() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut library = Library::open(dir.path()).expect("open library");
+    let inbox = library.ensure_default_collection().expect("inbox").id;
+    let gif = flashing_gif(&[PURE_RED, PURE_BLUE]);
+    save_into(&mut library, inbox, gif, "flash.gif");
+    drop(library);
+
+    let mut rt = open_app(dir.path());
+    type_text(&mut rt, "f");
+    let (_, flash) = images_by_name(&rt).remove(0);
+    let middle = on_screen(&rt, flash.center);
+    // One GPU throughout, as the window has, so that each frame has to replace the last.
+    let mut screen = Screen::new(&mut rt);
+    let second = (1.0 / FRAME).round() as usize;
+
+    let shot = screen.shot(&mut rt, "canvas_gif_first.png");
+    assert_colors([shot.at(middle)], [PURE_RED], "the first frame");
+    frames(&mut rt, second + 6);
+    let shot = screen.shot(&mut rt, "canvas_gif_second.png");
+    assert_colors([shot.at(middle)], [PURE_BLUE], "the second, a second on");
+    frames(&mut rt, second);
+    let shot = screen.shot(&mut rt, "canvas_gif_again.png");
+    assert_colors([shot.at(middle)], [PURE_RED], "the first again");
+
+    assert!(
+        rt.wake_deadline().is_some(),
+        "an idle window wakes for the next frame"
     );
 }
 
