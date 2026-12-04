@@ -213,6 +213,7 @@ fn run(
         } => {
             let options =
                 ImageOptions::resolve(library, collection.as_deref(), tags, note, source)?;
+            options.check_tags(library)?;
             return add(library, &paths, &options, &mut out, stderr);
         }
         Cmd::ImportPur { path, name } => {

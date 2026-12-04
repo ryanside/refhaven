@@ -3,6 +3,7 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -136,6 +137,16 @@ fn ids(list: &Value) -> Vec<&str> {
         .iter()
         .map(|entry| entry["id"].as_str().unwrap())
         .collect()
+}
+
+/// How many image files the library holds on disk.
+fn blob_files(server: &Server) -> usize {
+    let Ok(prefixes) = fs::read_dir(server.files().join("library").join("blobs")) else {
+        return 0;
+    };
+    prefixes
+        .map(|prefix| fs::read_dir(prefix.unwrap().path()).unwrap().count())
+        .sum()
 }
 
 #[test]
@@ -332,6 +343,42 @@ fn tools_manage_refs_from_adding_to_restoring() {
     let items = server.tool("get_board", json!({ "collection": "Beach" }))["items"].clone();
     assert_eq!(items[0]["kind"]["ref_id"], id.as_str());
     assert_eq!(items[0]["ref_name"], "Dusk");
+}
+
+#[test]
+fn add_image_saves_the_image_its_board_item_and_its_tags_together_or_not_at_all() {
+    let mut server = Server::new();
+    let a = server.png("a.png", 1);
+
+    // The second tag is refused once the image, its board item, and the first tag are written.
+    let refused = server.tool_error(
+        "add_image",
+        json!({ "path": a, "collection": "Inbox", "tags": ["first", " "] }),
+    );
+    assert!(refused.contains("tag"), "{refused}");
+    assert_eq!(
+        server.tool("list_refs", json!({ "include_trashed": true })),
+        json!([])
+    );
+    assert_eq!(
+        server.tool(
+            "list_refs",
+            json!({ "tag": "first", "include_trashed": true })
+        ),
+        json!([])
+    );
+    let board = server.tool("get_board", json!({ "collection": "Inbox" }));
+    assert_eq!(board["items"], json!([]));
+    assert_eq!(blob_files(&server), 0);
+
+    let added = server.tool(
+        "add_image",
+        json!({ "path": a, "collection": "Inbox", "tags": ["first", "second"] }),
+    );
+    assert_eq!(added["ref"]["tags"], json!(["first", "second"]));
+    let board = server.tool("get_board", json!({ "collection": "Inbox" }));
+    assert_eq!(shown(&board), ["a.png"]);
+    assert_eq!(blob_files(&server), 1);
 }
 
 #[test]

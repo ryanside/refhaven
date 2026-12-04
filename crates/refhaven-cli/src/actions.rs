@@ -75,8 +75,7 @@ pub fn delete_collection(library: &mut Library, key: &str) -> Result<CollectionV
     Ok(collection.into())
 }
 
-/// What every image in one add shares. Building it resolves the collection and checks the
-/// tags, so a bad one turns the whole add away before any image is saved.
+/// What every image in one add shares. Building it resolves the collection.
 pub struct ImageOptions {
     collection_id: Option<CollectionId>,
     tags: Vec<String>,
@@ -95,7 +94,6 @@ impl ImageOptions {
         let collection_id = collection
             .map(|key| resolve_collection(library, key).map(|collection| collection.id))
             .transpose()?;
-        check_tags(library, &tags)?;
         Ok(Self {
             collection_id,
             tags,
@@ -103,21 +101,23 @@ impl ImageOptions {
             source_url,
         })
     }
-}
 
-/// Turns away a tag the library would refuse, so a run of tag commands applies all or none.
-fn check_tags(library: &Library, tags: &[String]) -> Result<(), Error> {
-    for tag in tags {
-        // Filtering by a tag runs it through the same check that adding it does.
-        library.list_refs(RefFilter {
-            tag: Some(tag.clone()),
-            ..RefFilter::default()
-        })?;
+    /// Turns away a tag the library would refuse. Each image is saved with its tags or not at
+    /// all, so this only lets an add of several images fail before the first is saved.
+    pub fn check_tags(&self, library: &Library) -> Result<(), Error> {
+        for tag in &self.tags {
+            // Filtering by a tag runs it through the same check that adding it does.
+            library.list_refs(RefFilter {
+                tag: Some(tag.clone()),
+                ..RefFilter::default()
+            })?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
-/// Saves the image at `path`, named after its file unless `name` is given, then tags it.
+/// Saves the image at `path`, named after its file unless `name` is given, and tags it. The
+/// image, its place on the board, and its tags are saved together or not at all.
 pub fn add_image(
     library: &mut Library,
     path: &Path,
@@ -129,34 +129,18 @@ pub fn add_image(
         path.file_name()
             .map_or_else(|| "Image".to_owned(), |n| n.to_string_lossy().into_owned())
     });
-    let outcome = library.apply(Command::SaveImage {
-        bytes,
-        name,
-        note: options.note.clone(),
-        source_url: options.source_url.clone(),
-        collection_id: options.collection_id,
-    })?;
-    let CommandOutcome::ImageSaved {
-        record,
-        deduplicated,
-        placed,
-    } = outcome
-    else {
-        unreachable!("saving an image answers ImageSaved, not {outcome:?}");
-    };
-    for tag in &options.tags {
-        apply_tags(
-            library,
-            Command::AddTag {
-                ref_id: record.id,
-                tag: tag.clone(),
-            },
-        )?;
-    }
+    let saved = library.save_image_with_tags(
+        &bytes,
+        &name,
+        options.note.clone(),
+        options.source_url.as_deref(),
+        options.collection_id,
+        &options.tags,
+    )?;
     Ok(AddedImage {
-        detail: library.get_ref(record.id)?.into(),
-        deduplicated,
-        placed,
+        detail: library.get_ref(saved.record.id)?.into(),
+        deduplicated: saved.deduplicated,
+        placed: saved.placed,
     })
 }
 
@@ -261,6 +245,7 @@ pub fn untag_ref(library: &mut Library, ref_id: RefId, tags: &[String]) -> Resul
     })
 }
 
+/// Applies one tag command for each tag, all of them or none.
 fn change_tags(
     library: &mut Library,
     ref_id: RefId,
@@ -270,15 +255,14 @@ fn change_tags(
     if tags.is_empty() {
         return Err(Error::Invalid("give at least one tag"));
     }
-    check_tags(library, tags)?;
-    let mut current = Vec::new();
-    for tag in tags {
-        current = apply_tags(library, command(ref_id, tag.clone()))?;
+    let commands = tags
+        .iter()
+        .map(|tag| command(ref_id, tag.clone()))
+        .collect();
+    match library.apply_all(commands)?.pop() {
+        Some(CommandOutcome::Tags { tags, .. }) => Ok(TagsView { ref_id, tags }),
+        outcome => unreachable!("a tag command answers Tags, not {outcome:?}"),
     }
-    Ok(TagsView {
-        ref_id,
-        tags: current,
-    })
 }
 
 pub fn trash_ref(library: &mut Library, id: RefId) -> Result<RefView, Error> {
@@ -384,13 +368,6 @@ fn apply_ref(library: &mut Library, command: Command) -> Result<RefRecord, Error
     match library.apply(command)? {
         CommandOutcome::Ref(record) => Ok(record),
         outcome => unreachable!("a ref command answers Ref, not {outcome:?}"),
-    }
-}
-
-fn apply_tags(library: &mut Library, command: Command) -> Result<Vec<String>, Error> {
-    match library.apply(command)? {
-        CommandOutcome::Tags { tags, .. } => Ok(tags),
-        outcome => unreachable!("a tag command answers Tags, not {outcome:?}"),
     }
 }
 

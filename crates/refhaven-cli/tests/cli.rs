@@ -498,6 +498,8 @@ fn tag_and_untag_normalize_and_apply_all_or_none() {
 
     rh.fails(1, ["tag", &id, "kept-out", " "]);
     assert_eq!(strings(&rh.json(["show", &id])["tags"]), ["dusk"]);
+    rh.fails(1, ["untag", &id, "dusk", " "]);
+    assert_eq!(strings(&rh.json(["show", &id])["tags"]), ["dusk"]);
     rh.fails(2, ["tag", &id]);
     let unknown = "01a2427a-b175-7258-afae-2d07975401fe";
     assert!(rh.fails(1, ["tag", unknown, "x"]).contains("not found"));

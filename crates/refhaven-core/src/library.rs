@@ -11,7 +11,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, TransactionBehavior, params_from_iter};
 
 use crate::blob::BlobStore;
-use crate::command::{Command, CommandOutcome, Execution};
+use crate::command::{Command, CommandOutcome, Execution, SavedImage};
 use crate::oplog::{self, Op, OpRecord};
 use crate::records::{
     self, COLLECTION_SELECT, CanvasSnapshot, CollectionRecord, REF_SELECT, RefDetail, RefFilter,
@@ -64,6 +64,42 @@ impl Library {
 
     pub fn apply(&mut self, command: Command) -> Result<CommandOutcome, CoreError> {
         self.transact(|execution| execution.run(command))
+    }
+
+    /// Runs the commands in order in one transaction and logs each op, or changes nothing.
+    pub fn apply_all(&mut self, commands: Vec<Command>) -> Result<Vec<CommandOutcome>, CoreError> {
+        self.transact_ops(|execution| {
+            let applied = commands
+                .into_iter()
+                .map(|command| execution.run(command))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(applied.into_iter().unzip())
+        })
+    }
+
+    /// Saves an image and tags its new ref in one transaction. The blob, the ref, its item on
+    /// `collection_id`'s board, and every tag are written and logged, or none of them is.
+    pub fn save_image_with_tags(
+        &mut self,
+        bytes: &[u8],
+        name: &str,
+        note: Option<String>,
+        source_url: Option<&str>,
+        collection_id: Option<CollectionId>,
+        tags: &[String],
+    ) -> Result<SavedImage, CoreError> {
+        self.transact_ops(|execution| {
+            let (saved, op) = execution.save_image(bytes, name, note, source_url, collection_id)?;
+            let mut ops = vec![op];
+            for tag in tags {
+                let (_, op) = execution.run(Command::AddTag {
+                    ref_id: saved.record.id,
+                    tag: tag.clone(),
+                })?;
+                ops.push(op);
+            }
+            Ok((saved, ops))
+        })
     }
 
     /// Runs one write in a transaction and logs its op, or changes nothing.

@@ -72,6 +72,14 @@ pub struct PlacedItem {
     pub item: CanvasItem,
 }
 
+/// A newly saved image. `deduplicated` is true when the library already held these exact bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedImage {
+    pub record: RefRecord,
+    pub deduplicated: bool,
+    pub placed: Option<PlacedItem>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum CommandOutcome {
     /// `deduplicated` is true when the library already held these exact bytes.
@@ -106,7 +114,16 @@ impl Execution<'_> {
                 note,
                 source_url,
                 collection_id,
-            } => self.save_image(&bytes, &name, note, source_url.as_deref(), collection_id),
+            } => {
+                let (saved, op) =
+                    self.save_image(&bytes, &name, note, source_url.as_deref(), collection_id)?;
+                let outcome = CommandOutcome::ImageSaved {
+                    record: saved.record,
+                    deduplicated: saved.deduplicated,
+                    placed: saved.placed,
+                };
+                Ok((outcome, op))
+            }
             Command::UpdateRef {
                 id,
                 name,
@@ -229,14 +246,14 @@ impl Execution<'_> {
         ))
     }
 
-    fn save_image(
+    pub(crate) fn save_image(
         &self,
         bytes: &[u8],
         name: &str,
         note: Option<String>,
         source_url: Option<&str>,
         collection_id: Option<CollectionId>,
-    ) -> Result<(CommandOutcome, Op), CoreError> {
+    ) -> Result<(SavedImage, Op), CoreError> {
         let image = Image::inspect(bytes)?;
         self.save_inspected(RefId::new(), &image, name, note, source_url, collection_id)
     }
@@ -250,7 +267,7 @@ impl Execution<'_> {
         note: Option<String>,
         source_url: Option<&str>,
         collection_id: Option<CollectionId>,
-    ) -> Result<(CommandOutcome, Op), CoreError> {
+    ) -> Result<(SavedImage, Op), CoreError> {
         let name = validate::name("name", name)?;
         let note = validate::note(note);
         let source_url = validate::source_url(source_url)?;
@@ -305,12 +322,12 @@ impl Execution<'_> {
             source_url,
             placed: placed.clone(),
         };
-        let outcome = CommandOutcome::ImageSaved {
+        let saved = SavedImage {
             record,
             deduplicated: inserted == 0,
             placed,
         };
-        Ok((outcome, op))
+        Ok((saved, op))
     }
 
     fn update_ref(
