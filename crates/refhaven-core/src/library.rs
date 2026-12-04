@@ -206,16 +206,15 @@ impl Library {
                 remaining.extend(iter);
                 break;
             }
-            match exists(&tx, hash) {
+            let found = exists(&tx, hash);
+            if tx.is_autocommit() {
+                remaining.push(hash);
+                remaining.extend(iter);
+                break;
+            }
+            match found {
                 Ok(true) => {}
-                Ok(false) => {
-                    if tx.is_autocommit() {
-                        remaining.push(hash);
-                        remaining.extend(iter);
-                        break;
-                    }
-                    self.blobs.discard(hash);
-                }
+                Ok(false) => self.blobs.discard(hash),
                 Err(_) => {
                     remaining.push(hash);
                     remaining.extend(iter);
@@ -466,18 +465,20 @@ mod tests {
         assert!(library.blob_path(h1).exists());
         assert!(library.blob_path(h2).exists());
 
-        // Case 2: even if a lookup returns Ok(false) after the transaction rolled back,
-        // the autocommit guard must refuse to delete and keep remaining hashes queued.
-        seen.clear();
-        library.drain_pending_orphan_blobs_with(|tx, hash| {
-            seen.push(hash);
-            let _ = tx.execute_batch("ROLLBACK");
-            Ok(false)
-        });
-        assert_eq!(seen, vec![h1], "must stop when write lock is lost");
-        assert_eq!(library.pending_orphan_blobs, vec![h1, h2]);
-        assert!(library.blob_path(h1).exists());
-        assert!(library.blob_path(h2).exists());
+        // Case 2: even if a lookup returns Ok(false) or Ok(true) after the transaction rolled
+        // back, the autocommit guard must preserve the current and remaining hashes and stop.
+        for outcome in [false, true] {
+            seen.clear();
+            library.drain_pending_orphan_blobs_with(|tx, hash| {
+                seen.push(hash);
+                let _ = tx.execute_batch("ROLLBACK");
+                Ok(outcome)
+            });
+            assert_eq!(seen, vec![h1], "must stop when write lock is lost");
+            assert_eq!(library.pending_orphan_blobs, vec![h1, h2]);
+            assert!(library.blob_path(h1).exists());
+            assert!(library.blob_path(h2).exists());
+        }
 
         // Once healthy, draining removes both unreferenced files under the write lock.
         library.drain_pending_orphan_blobs();
