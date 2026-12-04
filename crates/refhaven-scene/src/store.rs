@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::camera::{self, MAX_ZOOM, MIN_ZOOM};
+use crate::crop;
 use crate::geom::{Obb, Size, WorldRect, add};
 use crate::history::{Change, Entry, History, SceneDelta, Side};
 use crate::hit::{self, ResizeHandle, stack_order};
@@ -349,6 +350,20 @@ impl SceneStore {
                     FlipAxis::Horizontal => *flip_x = !*flip_x,
                     FlipAxis::Vertical => *flip_y = !*flip_y,
                 }
+            }
+        })
+    }
+
+    /// Shows each selected image whole again: its box grows to the uncropped image about the
+    /// same center.
+    pub fn reset_crop_selected(&mut self) -> SceneDelta {
+        self.update_selected(|item| {
+            if let Some(full) = crop::uncropped_world_box(item)
+                && let CanvasItemKind::Image { crop, .. } = &mut item.kind
+            {
+                *crop = None;
+                item.width = full.width;
+                item.height = full.height;
             }
         })
     }

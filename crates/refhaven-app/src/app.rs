@@ -9,15 +9,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use refhaven_core::{
-    CanvasOp, CollectionRecord, Command as LibraryCommand, CommandOutcome, CoreError, Library,
-    MAX_IMAGE_BYTES, RefRecord,
+    CanvasOp, CanvasSnapshot, CollectionRecord, Command as LibraryCommand, CommandOutcome,
+    CoreError, Library, MAX_IMAGE_BYTES, PurImportReport, RefRecord,
 };
 use refhaven_scene::{
-    BlobHash, Camera, CanvasItem, CanvasItemKind, CollectionId, Interaction, ItemId, NoteColor,
-    PLACED_EDGE, PLACEMENT_GAP, Radians, RefId, SceneDelta, SceneInput, SceneMutation, SceneStore,
-    ScreenPt, Size, WorldPt, fit_size, place_drop_row, screen_to_world,
+    BlobHash, Camera, CanvasItem, CanvasItemKind, CollectionId, Command as SceneCommand,
+    Interaction, ItemId, NoteColor, PLACED_EDGE, PLACEMENT_GAP, Radians, RefId, SceneDelta,
+    SceneInput, SceneMutation, SceneStore, ScreenPt, Size, WorldPt, fit_size, place_drop_row,
+    screen_to_world,
 };
 use rune::{ClipboardContent, Image, ImageCache, ImageLimits, TextEdit, Waker, WindowHandle};
+
+use crate::animation::{Frame, Playback};
+use crate::gallery::Gallery;
+use crate::quad_pass::CULL_MARGIN_PX;
+use crate::viewer::Viewer;
+
+mod views;
+
+pub use views::{GalleryScope, Step, ViewMode};
 
 /// How long the camera rests before its position is written, in seconds.
 pub const CAMERA_SETTLE_SECS: f64 = 0.5;
@@ -135,7 +145,10 @@ pub struct AppState {
     scene: SceneStore,
     images: ImageCache,
     decoded: HashMap<BlobHash, Image>,
-    /// How many of `decoded` the view last drew as ready.
+    /// The animated board images in view, each at the frame it shows now.
+    playback: Playback,
+    /// How many of the images on show, on the board, in the gallery and in the viewer, the view
+    /// last drew as ready.
     ready_images: usize,
     /// The camera as the library last stored it for `active`.
     saved_camera: Camera,
@@ -145,6 +158,9 @@ pub struct AppState {
     board_loaded: bool,
     /// Group parents stripped in memory because sibling members are in the trash.
     preserved_parents: HashMap<ItemId, ItemId>,
+    view: ViewMode,
+    gallery: Gallery,
+    viewer: Viewer,
     pub window: WindowMode,
     pub ui: Ui,
 }
@@ -165,11 +181,15 @@ impl AppState {
             scene,
             images: ImageCache::new(Arc::new(|| {})),
             decoded: HashMap::new(),
+            playback: Playback::default(),
             ready_images: 0,
             saved_camera: first.camera,
             camera_due: None,
             board_loaded: false,
             preserved_parents: HashMap::new(),
+            view: ViewMode::Canvas,
+            gallery: Gallery::default(),
+            viewer: Viewer::default(),
             window,
             ui: Ui::default(),
         };
@@ -211,8 +231,19 @@ impl AppState {
 
     /// The decoded image an image item shows, if its ref is known.
     pub fn image_for(&self, ref_id: RefId) -> Option<&Image> {
-        let record = self.refs.get(&ref_id)?;
-        self.decoded.get(&record.blob.hash)
+        self.blob_for(ref_id).map(|(_, image)| image)
+    }
+
+    /// The blob an image item shows and its decode, if its ref is known.
+    pub(crate) fn blob_for(&self, ref_id: RefId) -> Option<(BlobHash, &Image)> {
+        let hash = self.refs.get(&ref_id)?.blob.hash;
+        Some((hash, self.decoded.get(&hash)?))
+    }
+
+    /// The frame the board's animated image of `blob` shows now. `None` for a still, and for an
+    /// animation out of view.
+    pub(crate) fn frame(&self, blob: &BlobHash) -> Option<&Frame> {
+        self.playback.frame(blob)
     }
 
     pub fn decoded_images(&self) -> impl Iterator<Item = &Image> {
@@ -291,39 +322,79 @@ impl AppState {
         let mut imported = Imported::default();
         for image in images {
             let name = image.name.clone();
-            let outcome = self.save_image(image);
+            let outcome = self.save_image(image, None);
             imported.count(&name, outcome);
         }
-        self.place_imported(imported, at);
+        self.toast(imported.message());
+        self.place_imported(imported.saved, at);
     }
 
-    /// Imports image files at `at`, reading and saving one at a time. A file over the library's
-    /// size limit is turned away before it is read. Folders and unreadable files are skipped
-    /// like any other file that isn't an image.
+    /// Imports files at `at`, reading and saving one at a time. Images land on this board. A
+    /// file over the library's size limit is turned away before it is read, and folders and
+    /// unreadable files are skipped like any other file that isn't an image. Each PureRef board
+    /// then becomes a collection of its own, and the last one is shown.
     pub fn import_files(&mut self, paths: &[PathBuf], at: WorldPt) {
-        let mut imported = Imported::default();
-        for path in paths {
-            let name = path
-                .file_name()
-                .map_or_else(|| "Image".to_owned(), |n| n.to_string_lossy().into_owned());
-            let outcome = read_image_file(path).and_then(|bytes| {
-                self.save_image(NamedImage {
-                    name: name.clone(),
-                    bytes,
-                })
-            });
-            imported.count(&name, outcome);
+        let (boards, images): (Vec<&PathBuf>, Vec<&PathBuf>) =
+            paths.iter().partition(|path| is_pur(path));
+        let mut said = Vec::new();
+        if !images.is_empty() || boards.is_empty() {
+            let mut imported = Imported::default();
+            for path in images {
+                let name = file_name(path);
+                let outcome = read_image_file(path).and_then(|bytes| {
+                    self.save_image(
+                        NamedImage {
+                            name: name.clone(),
+                            bytes,
+                        },
+                        None,
+                    )
+                });
+                imported.count(&name, outcome);
+            }
+            said.push(imported.message());
+            self.place_imported(imported.saved, at);
         }
-        self.place_imported(imported, at);
+        for path in boards {
+            said.push(self.import_pur(path));
+        }
+        self.toast(said.join(" · "));
     }
 
-    fn save_image(&mut self, image: NamedImage) -> Result<RefRecord, CoreError> {
+    /// Imports the PureRef board at `path` into a new collection and shows it whole. Returns
+    /// how that went, to say.
+    fn import_pur(&mut self, path: &Path) -> String {
+        match self.library.import_pur_file(path, None) {
+            Ok(report) => {
+                let id = report.collection.id;
+                self.collections.push(report.collection.clone());
+                self.switch_collection(id);
+                if self.active == id {
+                    self.dispatch(SceneInput::Command(SceneCommand::FitAll));
+                }
+                pur_message(&report)
+            }
+            Err(error) => {
+                let name = file_name(path);
+                eprintln!("refhaven: couldn't import {name}: {error}");
+                format!("Couldn't import {name}: {error}")
+            }
+        }
+    }
+
+    /// Saves an image to the library. With a collection, the library also places it on that
+    /// collection's board.
+    fn save_image(
+        &mut self,
+        image: NamedImage,
+        collection_id: Option<CollectionId>,
+    ) -> Result<RefRecord, CoreError> {
         let outcome = self.library.apply(LibraryCommand::SaveImage {
             bytes: image.bytes,
             name: image.name,
             note: None,
             source_url: None,
-            collection_id: None,
+            collection_id,
         })?;
         let CommandOutcome::ImageSaved { record, .. } = outcome else {
             unreachable!("saving an image answers ImageSaved, not {outcome:?}");
@@ -331,11 +402,8 @@ impl AppState {
         Ok(record)
     }
 
-    /// Lays the images an import saved in a row centered on `at`, as one undoable edit, and
-    /// says how the import went.
-    fn place_imported(&mut self, imported: Imported, at: WorldPt) {
-        self.toast(imported.message());
-        let saved = imported.saved;
+    /// Lays the images an import saved in a row centered on `at`, as one undoable edit.
+    fn place_imported(&mut self, saved: Vec<RefRecord>, at: WorldPt) {
         if saved.is_empty() {
             return;
         }
@@ -398,42 +466,56 @@ impl AppState {
         }
     }
 
-    /// Saves this board's open note and camera, and shows another collection.
+    /// Saves this board's open note and camera, and shows another collection: its gallery from
+    /// a collection's gallery, and its board from anywhere else.
     pub fn switch_collection(&mut self, id: CollectionId) {
         self.ui.collections_menu_open = false;
-        if id == self.active {
-            return;
+        if id != self.active {
+            if !self.flush() {
+                return;
+            }
+            if let Err(error) = self.load_board(id) {
+                self.report("Couldn't open the collection", &error);
+                return;
+            }
         }
-        if !self.flush() {
-            return;
-        }
-        if let Err(error) = self.load_board(id) {
-            self.report("Couldn't open the collection", &error);
-        }
+        let next = match self.view {
+            ViewMode::Gallery(GalleryScope::Collection(_)) => {
+                ViewMode::Gallery(GalleryScope::Collection(id))
+            }
+            _ => ViewMode::Canvas,
+        };
+        self.show(next);
     }
 
-    /// Saves what is still only in memory: the note being typed and a view that hasn't
-    /// settled. The window's close and quit hooks run it, and so does dropping the state.
-    /// Returns `false` if saving the active note draft failed (leaving the draft intact to retry).
+    /// Saves what is still only in memory: the viewer's edited fields, the note being typed or
+    /// the crop being made, and a view that hasn't settled. The window's close and quit hooks
+    /// run it, and so does dropping the state.
+    /// Returns `false` if the library refused a field, the note or the crop, each of which stays
+    /// as it was to save again.
     pub fn flush(&mut self) -> bool {
+        let fields_saved = self.save_viewer_fields();
         if !self.board_loaded {
-            return true;
+            return fields_saved;
         }
-        let note_saved = self.flush_editing_note();
+        let edit_saved = self.flush_edit();
         self.save_camera();
-        note_saved
+        fields_saved && edit_saved
     }
 
-    /// Writes the active note draft (and any group dissolution from emptying a grouped note) to
-    /// SQLite before mutating `self.scene`. If SQLite refuses the write, the scene, editor, and
-    /// draft stay intact so a later flush can retry.
-    fn flush_editing_note(&mut self) -> bool {
-        if self.ui.editing_note.is_none() {
-            return true;
-        }
+    /// Writes the note being typed or the crop being made to SQLite, with whatever else ending
+    /// the edit changes, as emptying a grouped note dissolves its group, before `self.scene`
+    /// takes the change. If SQLite refuses the write, the scene, the editor and the draft stay
+    /// intact so a later flush can retry.
+    fn flush_edit(&mut self) -> bool {
+        let commit = match self.scene.interaction() {
+            Interaction::EditingNote { .. } => SceneCommand::CommitNote,
+            Interaction::Cropping { .. } => SceneCommand::CommitCrop,
+            _ => return true,
+        };
         self.sync_note_draft();
         let mut next = self.scene.clone();
-        let output = next.handle(SceneInput::Command(refhaven_scene::Command::CommitNote));
+        let output = next.handle(SceneInput::Command(commit));
         if !output.delta.is_empty() {
             let ops = self.canvas_ops_from_delta(output.delta);
             if let Err(error) = self.library.apply(LibraryCommand::ApplyCanvas {
@@ -469,6 +551,30 @@ impl AppState {
 
     fn load_board(&mut self, id: CollectionId) -> Result<(), CoreError> {
         let snapshot = self.library.load_canvas(id)?;
+        self.show_board(snapshot);
+        Ok(())
+    }
+
+    /// Reads the active board again after time away from it. A board the library holds as the
+    /// scene does keeps its selection and undo history.
+    fn refresh_board(&mut self) -> Result<(), CoreError> {
+        let snapshot = self.library.load_canvas(self.active)?;
+        let unchanged = self.board_loaded
+            && snapshot.items.len() == self.scene.items().len()
+            && snapshot
+                .items
+                .iter()
+                .all(|item| self.scene.item(item.id) == Some(item));
+        if unchanged {
+            self.refs = snapshot.refs;
+            self.sync_images();
+        } else {
+            self.show_board(snapshot);
+        }
+        Ok(())
+    }
+
+    fn show_board(&mut self, snapshot: CanvasSnapshot) {
         let stored_groups: HashSet<ItemId> = snapshot
             .items
             .iter()
@@ -484,7 +590,7 @@ impl AppState {
             })
             .collect();
 
-        self.active = id;
+        self.active = snapshot.collection.id;
         self.refs = snapshot.refs;
         self.ui.editing_note = None;
         self.ui.hovered_group = None;
@@ -502,7 +608,6 @@ impl AppState {
         self.camera_due = None;
         self.board_loaded = true;
         self.sync_images();
-        Ok(())
     }
 
     /// Puts the board back to what the library holds, keeping the view. Undo history goes
@@ -641,13 +746,39 @@ impl AppState {
         let ready = self
             .decoded
             .values()
+            .chain(self.gallery.thumbnails())
+            .chain(self.viewer.image())
             .filter(|image| image.is_ready())
             .count();
         if ready != self.ready_images {
             self.ready_images = ready;
             changed = true;
         }
+
+        let (new_frame, next_frame) = self.play_animations(now);
+        changed |= new_frame;
+        if let Some(due) = next_frame {
+            wake_at(due);
+        }
         (changed, wake)
+    }
+
+    /// Plays the animated images the board has in view up to `now`. Returns whether any shows a
+    /// new frame, and when the next frame of any is due.
+    fn play_animations(&mut self, now: f64) -> (bool, Option<f64>) {
+        let mut in_view = Vec::new();
+        // Most boards have no animation, and skip the search for the ones in view.
+        if self.view == ViewMode::Canvas && self.decoded.values().any(Image::is_animated) {
+            for item in self.scene.visible_items(CULL_MARGIN_PX) {
+                if let CanvasItemKind::Image { ref_id, .. } = item.kind
+                    && let Some((blob, image)) = self.blob_for(ref_id)
+                    && image.is_animated()
+                {
+                    in_view.push((blob, image.clone()));
+                }
+            }
+        }
+        self.playback.advance(now, &in_view)
     }
 
     /// Copies the note field's text into the note being edited. Returns whether it changed.
@@ -694,16 +825,27 @@ impl Drop for AppState {
 }
 
 /// Starts decoding a stored original. One past `MAX_DRAWN_SIDE` decodes scaled to fit it.
-fn decode(images: &ImageCache, record: &RefRecord) -> Image {
+pub(crate) fn decode(images: &ImageCache, record: &RefRecord) -> Image {
     let (width, height) = (record.blob.width, record.blob.height);
     if width.max(height) <= MAX_DRAWN_SIDE {
         return images.file(&record.blob_path, 0.0, 1.0);
     }
+    decode_scaled(images, record, MAX_DRAWN_SIDE as f32, 1.0)
+}
+
+/// Starts decoding a stored original scaled down to fit `size_pt` points square at `scale`
+/// pixels a point, however large the original is up to the source limits.
+pub(crate) fn decode_scaled(
+    images: &ImageCache,
+    record: &RefRecord,
+    size_pt: f32,
+    scale: f32,
+) -> Image {
     let limits = ImageLimits::new()
         .with_max_source_side(MAX_SOURCE_SIDE)
         .with_max_source_pixels(MAX_SOURCE_PIXELS)
         .with_max_source_alloc(MAX_SOURCE_ALLOC);
-    images.file_scaled_with_limits(&record.blob_path, MAX_DRAWN_SIDE as f32, 1.0, limits)
+    images.file_scaled_with_limits(&record.blob_path, size_pt, scale, limits)
 }
 
 /// Reads an image file, turning one over the library's size limit away before reading it and
@@ -730,6 +872,47 @@ fn read_image_file(path: &Path) -> Result<Vec<u8>, CoreError> {
     Ok(bytes)
 }
 
+/// Whether a file is a PureRef board, going by its name.
+fn is_pur(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pur"))
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(|| "Image".to_owned(), |n| n.to_string_lossy().into_owned())
+}
+
+/// `n` of a thing, as "1 image" or "3 images".
+fn counted(n: usize, thing: &str) -> String {
+    format!("{n} {thing}{}", if n == 1 { "" } else { "s" })
+}
+
+/// How a PureRef import went, in a line.
+fn pur_message(report: &PurImportReport) -> String {
+    let made: Vec<String> = [(report.images, "image"), (report.notes, "note")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, thing)| counted(n, thing))
+        .collect();
+    let made = if made.is_empty() {
+        "nothing".to_owned()
+    } else {
+        made.join(" and ")
+    };
+    let mut parts = Vec::new();
+    if report.used_fallback {
+        parts.push(format!("Recovered {made} from PureRef"));
+        parts.push("its layout couldn't be read".to_owned());
+    } else {
+        parts.push(format!("Imported {made} from PureRef"));
+    }
+    if report.skipped > 0 {
+        parts.push(format!("skipped {}", counted(report.skipped, "item")));
+    }
+    parts.join(" · ")
+}
+
 /// What an import saved, and how many files it turned away and why.
 #[derive(Default)]
 struct Imported {
@@ -753,25 +936,20 @@ impl Imported {
     }
 
     fn message(&self) -> String {
-        let plural = |n: usize| if n == 1 { "" } else { "s" };
         let added = self.saved.len();
         if added == 0 && self.too_large == 0 {
             return "Nothing added: no images there".to_owned();
         }
         let mut parts = vec![match added {
             0 => "Nothing added".to_owned(),
-            n => format!("Added {n} image{}", plural(n)),
+            n => format!("Added {}", counted(n, "image")),
         }];
         if self.too_large > 0 {
             let limit_mb = MAX_IMAGE_BYTES / (1024 * 1024);
             parts.push(format!("{} over the {limit_mb} MB limit", self.too_large));
         }
         if self.other > 0 {
-            parts.push(format!(
-                "skipped {} other file{}",
-                self.other,
-                plural(self.other)
-            ));
+            parts.push(format!("skipped {}", counted(self.other, "other file")));
         }
         parts.join(" · ")
     }

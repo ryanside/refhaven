@@ -3,6 +3,7 @@
 //! persists the `SceneDelta`s it returns.
 
 pub mod camera;
+pub mod crop;
 pub mod geom;
 pub mod history;
 pub mod hit;
@@ -16,6 +17,7 @@ pub use camera::{
     MAX_ZOOM, MIN_ZOOM, fit_bounds, pan, screen_to_world, visible_world_rect, world_to_screen,
     zoom_at,
 };
+pub use crop::uncropped_world_box;
 pub use geom::{Obb, Size, WorldRect};
 pub use history::{DEFAULT_HISTORY_LIMIT, SceneDelta, SceneMutation};
 pub use hit::{
@@ -23,7 +25,7 @@ pub use hit::{
     item_aabb, items_in_rect, selection_frame,
 };
 pub use interaction::{
-    Command, Interaction, Modifiers, PointerButton, Press, SceneInput, SceneOutput,
+    Command, CropDrag, Interaction, Modifiers, PointerButton, Press, SceneInput, SceneOutput,
 };
 pub use order::{OrderError, key_after, key_before, key_between, n_keys_between};
 pub use store::{ArrangeMode, Dirty, FlipAxis, SceneStore, Snapshot};

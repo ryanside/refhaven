@@ -154,6 +154,22 @@ fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     files
 }
 
+/// Makes every later insert into `table` that `condition` holds for fail, as a write the
+/// database cannot finish does.
+fn refuse_inserts(dir: &std::path::Path, table: &str, condition: &str) {
+    rusqlite::Connection::open(dir.join("library.sqlite3"))
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse_{table} BEFORE INSERT ON {table} WHEN {condition}
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+        ))
+        .unwrap();
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|&value| value.to_owned()).collect()
+}
+
 #[test]
 fn saving_the_same_bytes_twice_stores_one_byte_exact_blob() {
     let (dir, mut library) = open();
@@ -267,6 +283,43 @@ fn invalid_and_oversized_images_are_rejected_without_side_effects() {
     assert!(library.list_refs(RefFilter::default()).unwrap().is_empty());
     assert_eq!(op_count(&library), ops_before);
     assert!(files_under(&dir.path().join("blobs")).is_empty());
+}
+
+#[test]
+fn a_write_that_fails_after_storing_a_blob_deletes_only_the_blob_it_stored() {
+    let (dir, mut library) = open();
+    let (kept, _) = save_image(&mut library, png(1), "kept");
+    let inbox = library.ensure_default_collection().unwrap().id;
+    let ops_before = op_count(&library);
+    // An image is placed on a board only after its blob is on disk.
+    refuse_inserts(dir.path(), "canvas_items", "TRUE");
+
+    for (bytes, label) in [(png(2), "new bytes"), (png(1), "bytes already stored")] {
+        let saved = library.apply(Command::SaveImage {
+            bytes,
+            name: label.to_owned(),
+            note: None,
+            source_url: None,
+            collection_id: Some(inbox),
+        });
+        assert!(
+            matches!(saved, Err(CoreError::Sqlite(_))),
+            "{label}: {saved:?}"
+        );
+    }
+    // Bytes that are no board are recovered as one embedded image.
+    let imported = library.import_pur(&png(3), None);
+    assert!(
+        matches!(imported, Err(CoreError::Sqlite(_))),
+        "{imported:?}"
+    );
+
+    assert_eq!(op_count(&library), ops_before);
+    assert_eq!(
+        files_under(&dir.path().join("blobs")),
+        vec![kept.blob_path.clone()]
+    );
+    assert_eq!(library.read_blob(kept.blob.hash).unwrap(), png(1));
 }
 
 #[test]
@@ -800,6 +853,168 @@ fn tags_normalize_and_feed_search_and_filters() {
     );
     assert!(search(&library, "golden").is_empty());
     assert_eq!(search(&library, "sunset"), vec![sunset.id]);
+}
+
+#[test]
+fn an_image_saved_with_tags_is_written_and_logged_in_one_write() {
+    let (_dir, mut library) = open();
+    let inbox = library.ensure_default_collection().unwrap().id;
+    let seq = library.recent_ops(0, 100).unwrap().last().unwrap().seq;
+
+    let saved = library
+        .save_image_with_tags(
+            &png(1),
+            "sunset",
+            Some("warm".to_owned()),
+            Some("https://example.com/sunset"),
+            Some(inbox),
+            &strings(&["Golden  Hour", "dusk"]),
+        )
+        .unwrap();
+
+    assert!(!saved.deduplicated);
+    let detail = library.get_ref(saved.record.id).unwrap();
+    assert_eq!(detail.record, saved.record);
+    assert_eq!(detail.record.note.as_deref(), Some("warm"));
+    assert_eq!(detail.tags, ["dusk", "golden hour"]);
+    let placed = saved.placed.expect("placed on the board");
+    assert_eq!(placed.collection_id, inbox);
+    assert_eq!(library.load_canvas(inbox).unwrap().items, [placed.item]);
+    let kinds: Vec<&str> = library
+        .recent_ops(seq, 100)
+        .unwrap()
+        .iter()
+        .map(|record| record.op.kind())
+        .collect();
+    assert_eq!(kinds, ["save_image", "add_tag", "add_tag"]);
+}
+
+#[test]
+fn a_failed_second_tag_rolls_back_the_image_its_board_item_and_the_first_tag() {
+    let (dir, mut library) = open();
+    let inbox = library.ensure_default_collection().unwrap().id;
+    let ops_before = op_count(&library);
+    refuse_inserts(dir.path(), "tags", "NEW.name = 'unwritable'");
+
+    let refused = library.save_image_with_tags(
+        &png(1),
+        "refused",
+        None,
+        None,
+        Some(inbox),
+        &strings(&["dusk", "   "]),
+    );
+    assert!(
+        matches!(refused, Err(CoreError::InvalidField { field: "tag", .. })),
+        "{refused:?}"
+    );
+    let failed = library.save_image_with_tags(
+        &png(2),
+        "failed",
+        None,
+        None,
+        Some(inbox),
+        &strings(&["dusk", "unwritable"]),
+    );
+    assert!(matches!(failed, Err(CoreError::Sqlite(_))), "{failed:?}");
+
+    let everything = RefFilter {
+        include_trashed: true,
+        ..RefFilter::default()
+    };
+    assert!(library.list_refs(everything).unwrap().is_empty());
+    assert!(library.load_canvas(inbox).unwrap().items.is_empty());
+    assert!(library.list_ref_tags().unwrap().is_empty());
+    assert_eq!(op_count(&library), ops_before);
+    assert!(files_under(&dir.path().join("blobs")).is_empty());
+}
+
+#[test]
+fn commands_applied_together_all_apply_or_none_does() {
+    let (_dir, mut library) = open();
+    let (record, _) = save_image(&mut library, png(1), "tagged");
+    let ref_id = record.id;
+    let add = |tag: &str| Command::AddTag {
+        ref_id,
+        tag: tag.to_owned(),
+    };
+    let remove = |tag: &str| Command::RemoveTag {
+        ref_id,
+        tag: tag.to_owned(),
+    };
+
+    let outcomes = library.apply_all(vec![add("dusk"), add("sky")]).unwrap();
+    assert_eq!(
+        outcomes,
+        [
+            CommandOutcome::Tags {
+                ref_id,
+                tags: strings(&["dusk"])
+            },
+            CommandOutcome::Tags {
+                ref_id,
+                tags: strings(&["dusk", "sky"])
+            },
+        ]
+    );
+    let ops_before = op_count(&library);
+
+    for commands in [
+        vec![add("dawn"), add("   ")],
+        vec![remove("dusk"), remove("   ")],
+        vec![remove("sky"), Command::TrashRef { id: RefId::new() }],
+    ] {
+        assert!(library.apply_all(commands).is_err());
+        assert_eq!(library.get_ref(ref_id).unwrap().tags, ["dusk", "sky"]);
+        assert_eq!(op_count(&library), ops_before);
+    }
+}
+
+#[test]
+fn listing_ref_tags_pairs_every_tag_with_its_refs_in_tag_order() {
+    let (_dir, mut library) = open();
+    assert_eq!(library.list_ref_tags().unwrap(), []);
+    let (sunset, _) = save_image(&mut library, png(40), "Beach sunset");
+    let (forest, _) = save_image(&mut library, png(41), "Forest path");
+    for (ref_id, tag) in [
+        (sunset.id, "warm"),
+        (forest.id, "moody"),
+        (forest.id, "warm"),
+    ] {
+        library
+            .apply(Command::AddTag {
+                ref_id,
+                tag: tag.to_owned(),
+            })
+            .unwrap();
+    }
+    library.apply(Command::TrashRef { id: forest.id }).unwrap();
+
+    let mut warm = [sunset.id, forest.id];
+    warm.sort();
+    assert_eq!(
+        library.list_ref_tags().unwrap(),
+        [
+            (forest.id, "moody".to_owned()),
+            (warm[0], "warm".to_owned()),
+            (warm[1], "warm".to_owned()),
+        ],
+        "a trashed ref keeps its tags"
+    );
+
+    library
+        .apply(Command::RemoveTag {
+            ref_id: forest.id,
+            tag: "warm".to_owned(),
+        })
+        .unwrap();
+    assert_eq!(
+        library.list_ref_tags().unwrap(),
+        [
+            (forest.id, "moody".to_owned()),
+            (sunset.id, "warm".to_owned()),
+        ]
+    );
 }
 
 #[test]

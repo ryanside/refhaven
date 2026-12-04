@@ -70,6 +70,10 @@ pub const CHROME_PRESS: Color = Color {
 
 pub const LABEL: TextStyle = TextStyle::new(12.0, 500.0);
 pub const HINT: TextStyle = TextStyle::new(13.0, 400.0);
+/// A view's title: the gallery's scope, the viewer's image.
+pub const TITLE: TextStyle = TextStyle::new(15.0, 600.0);
+/// The heading over a part of the inspector.
+pub const SECTION: TextStyle = TextStyle::new(11.0, 600.0);
 
 /// A note's paper and ink.
 pub fn note_colors(color: NoteColor) -> (Color, Color) {

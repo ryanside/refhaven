@@ -4,7 +4,7 @@ use refhaven_scene::{Camera, CanvasItem, CanvasItemKind, NormalizedRect};
 use crate::CoreError;
 use crate::error::invalid;
 
-const MAX_NAME_CHARS: usize = 255;
+pub(crate) const MAX_NAME_CHARS: usize = 255;
 const MAX_TAG_CHARS: usize = 50;
 const MAX_URL_BYTES: usize = 2048;
 

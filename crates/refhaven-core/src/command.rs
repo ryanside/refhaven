@@ -1,4 +1,6 @@
-use refhaven_scene::{Camera, CanvasItem, CollectionId, ItemId, RefId};
+use std::cell::RefCell;
+
+use refhaven_scene::{BlobHash, Camera, CanvasItem, CollectionId, ItemId, RefId};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +72,14 @@ pub struct PlacedItem {
     pub item: CanvasItem,
 }
 
+/// A newly saved image. `deduplicated` is true when the library already held these exact bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedImage {
+    pub record: RefRecord,
+    pub deduplicated: bool,
+    pub placed: Option<PlacedItem>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum CommandOutcome {
     /// `deduplicated` is true when the library already held these exact bytes.
@@ -91,6 +101,8 @@ pub(crate) struct Execution<'a> {
     pub tx: &'a Connection,
     pub blobs: &'a BlobStore,
     pub now: i64,
+    /// The blobs this write put on disk, which a write that fails must delete again.
+    pub new_blobs: RefCell<Vec<BlobHash>>,
 }
 
 impl Execution<'_> {
@@ -102,7 +114,16 @@ impl Execution<'_> {
                 note,
                 source_url,
                 collection_id,
-            } => self.save_image(&bytes, &name, note, source_url.as_deref(), collection_id),
+            } => {
+                let (saved, op) =
+                    self.save_image(&bytes, &name, note, source_url.as_deref(), collection_id)?;
+                let outcome = CommandOutcome::ImageSaved {
+                    record: saved.record,
+                    deduplicated: saved.deduplicated,
+                    placed: saved.placed,
+                };
+                Ok((outcome, op))
+            }
             Command::UpdateRef {
                 id,
                 name,
@@ -225,23 +246,38 @@ impl Execution<'_> {
         ))
     }
 
-    fn save_image(
+    pub(crate) fn save_image(
         &self,
         bytes: &[u8],
         name: &str,
         note: Option<String>,
         source_url: Option<&str>,
         collection_id: Option<CollectionId>,
-    ) -> Result<(CommandOutcome, Op), CoreError> {
+    ) -> Result<(SavedImage, Op), CoreError> {
         let image = Image::inspect(bytes)?;
+        self.save_inspected(RefId::new(), &image, name, note, source_url, collection_id)
+    }
+
+    /// Saves an image that already passed inspection as the new ref `ref_id`.
+    pub(crate) fn save_inspected(
+        &self,
+        ref_id: RefId,
+        image: &Image<'_>,
+        name: &str,
+        note: Option<String>,
+        source_url: Option<&str>,
+        collection_id: Option<CollectionId>,
+    ) -> Result<(SavedImage, Op), CoreError> {
         let name = validate::name("name", name)?;
         let note = validate::note(note);
         let source_url = validate::source_url(source_url)?;
         if let Some(collection_id) = collection_id {
             self.touch_collection(collection_id)?;
         }
-        self.blobs.put(&image)?;
         let blob = image.info();
+        if self.blobs.put(image)? {
+            self.new_blobs.borrow_mut().push(blob.hash);
+        }
         let inserted = self.tx.execute(
             "INSERT INTO blobs (hash, mime, byte_size, width, height, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (hash) DO NOTHING",
@@ -254,7 +290,6 @@ impl Execution<'_> {
                 self.now
             ],
         )?;
-        let ref_id = RefId::new();
         self.tx.execute(
             "INSERT INTO refs (id, blob_hash, name, note, source_url, created_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
@@ -287,12 +322,12 @@ impl Execution<'_> {
             source_url,
             placed: placed.clone(),
         };
-        let outcome = CommandOutcome::ImageSaved {
+        let saved = SavedImage {
             record,
             deduplicated: inserted == 0,
             placed,
         };
-        Ok((outcome, op))
+        Ok((saved, op))
     }
 
     fn update_ref(
