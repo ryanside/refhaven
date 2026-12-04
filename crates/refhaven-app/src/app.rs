@@ -373,8 +373,7 @@ impl AppState {
         self.refs = snapshot.refs;
         self.ui.editing_note = None;
         self.ui.hovered_group = None;
-        let repairs = self.scene.load_items(snapshot.items);
-        self.persist_delta(repairs);
+        self.scene.load_items(snapshot.items);
         self.scene.set_camera(snapshot.collection.camera);
         self.saved_camera = snapshot.collection.camera;
         self.camera_due = None;

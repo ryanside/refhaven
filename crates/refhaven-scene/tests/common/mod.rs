@@ -50,7 +50,7 @@ pub fn store_with(items: Vec<CanvasItem>) -> SceneStore {
         .zip(keys)
         .map(|(item, z)| CanvasItem { z, ..item })
         .collect();
-    assert!(store.load_items(items).is_empty());
+    store.load_items(items);
     store.take_dirty();
     store
 }

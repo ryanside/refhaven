@@ -407,9 +407,8 @@ fn loading_repairs_broken_keys_parents_and_lone_groups() {
     c.parent = Some(id(50));
 
     let mut store = SceneStore::new();
-    let delta = store.load_items(vec![a, b, lone_group, c]);
-    assert_eq!(removed(&delta), vec![id(50)]);
-    assert_eq!(upserted(&delta), vec![id(2), id(3)]);
+    store.load_items(vec![a, b, lone_group, c]);
+    assert!(store.item(id(50)).is_none(), "a group of one dissolves");
     assert!(
         store
             .items()

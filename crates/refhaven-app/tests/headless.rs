@@ -9,11 +9,12 @@ use std::sync::Arc;
 use image::{ImageFormat, Rgb, RgbImage};
 use refhaven_app::{AppState, WindowMode};
 use refhaven_core::{
-    CanvasItem, CanvasItemKind, CollectionId, Command, ItemId, Library, NoteColor,
+    CanvasItem, CanvasItemKind, CanvasOp, CollectionId, Command, ItemId, Library, NoteColor,
+    Radians, RefId,
 };
 use refhaven_scene::hit::frame_handles;
 use refhaven_scene::{
-    FrameHandle, PLACED_EDGE, PLACEMENT_GAP, ResizeHandle, ScreenPt, WorldPt, item_aabb,
+    FrameHandle, PLACED_EDGE, PLACEMENT_GAP, ResizeHandle, ScreenPt, WorldPt, WorldRect, item_aabb,
     screen_to_world, world_to_screen,
 };
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
@@ -711,4 +712,81 @@ fn dropped_files_land_in_a_row_at_the_drop_point() {
         .map(|(name, _)| name)
         .collect();
     assert_eq!(names, ["ref-0.png", "ref-2.png", "ref-3.jpg"]);
+}
+
+fn ref_of(item: &CanvasItem) -> RefId {
+    match item.kind {
+        CanvasItemKind::Image { ref_id, .. } => ref_id,
+        _ => panic!("{item:?} is not an image"),
+    }
+}
+
+#[test]
+fn opening_a_board_with_a_trashed_member_keeps_its_group_in_sqlite() {
+    let (dir, inbox) = library_with_references(1);
+    let mut library = Library::open(dir.path()).expect("open library");
+    let image = library.load_canvas(inbox).expect("load").items.remove(0);
+    let ref_id = ref_of(&image);
+    let group_id = ItemId::new();
+    let image = CanvasItem {
+        parent: Some(group_id),
+        ..image
+    };
+    let note = CanvasItem {
+        id: ItemId::new(),
+        parent: Some(group_id),
+        center: WorldPt::new(image.center.x + image.width, image.center.y),
+        width: 200.0,
+        height: 100.0,
+        rotation: Radians::ZERO,
+        z: refhaven_scene::key_after(Some(&image.z)).expect("a key above"),
+        kind: CanvasItemKind::Note {
+            text: "lit from the left".into(),
+            color: NoteColor::Sage,
+        },
+    };
+    let bounds = WorldRect::union_all([item_aabb(&image), item_aabb(&note)]).expect("two members");
+    let group = CanvasItem {
+        id: group_id,
+        parent: None,
+        center: bounds.center(),
+        width: bounds.width(),
+        height: bounds.height(),
+        rotation: Radians::ZERO,
+        z: image.z.clone(),
+        kind: CanvasItemKind::Group { label: None },
+    };
+    library
+        .apply(Command::ApplyCanvas {
+            collection_id: inbox,
+            ops: vec![
+                CanvasOp::Upsert(group),
+                CanvasOp::Upsert(image),
+                CanvasOp::Upsert(note),
+            ],
+        })
+        .expect("group the image and a note");
+    let grouped = sorted(stored(dir.path(), inbox));
+    library
+        .apply(Command::TrashRef { id: ref_id })
+        .expect("trash the image");
+
+    let rt = open_app(dir.path());
+    assert_eq!(
+        rt.state.scene().items().len(),
+        1,
+        "only the note shows while its image is in the trash"
+    );
+    drop(rt);
+
+    library
+        .apply(Command::RestoreRef { id: ref_id })
+        .expect("restore the image");
+    assert_eq!(
+        sorted(stored(dir.path(), inbox)),
+        grouped,
+        "SQLite still holds the group"
+    );
+    let rt = open_app(dir.path());
+    assert_eq!(scene_items(&rt), grouped, "and the board shows it whole");
 }

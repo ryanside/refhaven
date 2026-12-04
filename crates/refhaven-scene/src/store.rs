@@ -161,8 +161,9 @@ impl SceneStore {
     // Loading and viewing. None of these are undoable.
 
     /// Replaces the scene with stored items, and empties the selection and history. Items that
-    /// break an invariant are repaired, and the repairs come back for storage to save.
-    pub fn load_items(&mut self, items: Vec<CanvasItem>) -> SceneDelta {
+    /// break an invariant are repaired here only: storage may hold items the scene never sees,
+    /// such as an image in the trash, so the stored rows stay as they are.
+    pub fn load_items(&mut self, items: Vec<CanvasItem>) {
         self.items = items.into_iter().map(|item| (item.id, item)).collect();
         self.selection.clear();
         self.interaction = Interaction::Idle;
@@ -189,7 +190,6 @@ impl SceneStore {
                 .or_insert_with(|| self.items.get(&group).cloned());
         }
         self.normalize_groups(&mut before);
-        SceneDelta::toward(&self.diff(before), Side::After)
     }
 
     pub fn set_viewport(&mut self, viewport: (f32, f32)) {
