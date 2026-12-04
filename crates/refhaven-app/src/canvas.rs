@@ -54,6 +54,12 @@ pub fn canvas(s: &AppState) -> El {
             tx.instant();
         })
         .on_key_up(key_up)
+        .on_window_focus(|s: &mut AppState, focused, _| {
+            // Space's key-up goes to whichever window has focus by then.
+            if !focused {
+                s.ui.space_held = false;
+            }
+        })
         .on_pointer_move_local(hover);
     if s.ui.space_held {
         root = root.cursor(Cursor::Grab);
@@ -341,7 +347,10 @@ fn drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
             );
         }
         Phase::Move => send(s, SceneInput::PointerMove { pos, modifiers }, tx),
-        Phase::Up if d.cancelled() => command(s, Command::Cancel, tx),
+        Phase::Up if d.cancelled() => {
+            s.ui.space_held = false;
+            command(s, Command::Cancel, tx);
+        }
         Phase::Up => {
             send(s, SceneInput::PointerMove { pos, modifiers }, tx);
             send(s, SceneInput::PointerUp, tx);
@@ -463,6 +472,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn plain_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Escape => {
+            s.ui.space_held = false;
             if s.ui.collections_menu_open || s.ui.new_collection.is_some() {
                 s.ui.collections_menu_open = false;
                 s.ui.new_collection = None;

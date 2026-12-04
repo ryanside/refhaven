@@ -9,8 +9,8 @@ mod chrome;
 mod theme;
 
 pub use app::{
-    AppState, BACKGROUND_STEPS, CAMERA_SETTLE_SECS, DEFAULT_VIEWPORT, NamedImage, Toast, Ui,
-    WindowMode,
+    AppState, BACKGROUND_STEPS, CAMERA_SETTLE_SECS, DEFAULT_VIEWPORT, NamedImage, ReleaseShortcut,
+    Toast, Ui, WindowMode,
 };
 pub use canvas::{CANVAS, NOTE_EDITOR, on_key};
 

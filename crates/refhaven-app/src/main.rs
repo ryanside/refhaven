@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::OnceLock;
 
-use refhaven_app::{AppState, DEFAULT_VIEWPORT, WindowMode};
+use refhaven_app::{AppState, DEFAULT_VIEWPORT, ReleaseShortcut, WindowMode};
 use refhaven_core::Library;
-use rune::{App, AppSpec, Chrome, WindowOptions};
+use rune::{App, AppHandle, AppSpec, Chrome, Shortcut, WindowOptions};
 
 /// What the command line asked for.
 struct Launch {
@@ -76,6 +76,7 @@ fn main() -> ExitCode {
     };
     let app = App::new(spec);
     let handle = app.handle();
+    let mut wants_release_shortcut = overlay;
     let app = app
         .chrome(Chrome {
             drag_regions: true,
@@ -85,11 +86,17 @@ fn main() -> ExitCode {
         .on_quit(|s, _| s.flush())
         .on_ready(move |window| {
             let window = window.clone();
-            handle.update(move |s, _| s.window.window_handle = Some(window));
+            let shortcut = std::mem::take(&mut wants_release_shortcut)
+                .then(|| register_release_shortcut(&handle));
+            handle.update(move |s, _| {
+                s.window.window_handle = Some(window);
+                if let Some(shortcut) = shortcut {
+                    s.window.release_shortcut = shortcut;
+                }
+            });
         });
     let app = if overlay {
         app.window_options(overlay_options())
-            .global_shortcut("cmd+shift+l", |s, _| s.toggle_click_through())
     } else {
         app.window_options(WindowOptions {
             transparent: true,
@@ -98,6 +105,17 @@ fn main() -> ExitCode {
     };
     app.run();
     ExitCode::SUCCESS
+}
+
+/// Asks the system for ⌘⇧L, which turns click-through off from any app.
+fn register_release_shortcut(handle: &AppHandle<AppState>) -> ReleaseShortcut {
+    let registered = "cmd+shift+l".parse::<Shortcut>().and_then(|shortcut| {
+        handle.register_shortcut(shortcut, |s: &mut AppState, _| s.toggle_click_through())
+    });
+    match registered {
+        Ok(_) => ReleaseShortcut::Registered,
+        Err(error) => ReleaseShortcut::Failed(error.to_string()),
+    }
 }
 
 /// A transparent always-on-top panel over the primary display that takes clicks until the user

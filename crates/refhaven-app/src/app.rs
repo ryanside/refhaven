@@ -48,6 +48,19 @@ pub struct WindowMode {
     pub click_through: bool,
     /// The native window, once it exists. Headless runs never get one.
     pub window_handle: Option<WindowHandle>,
+    /// Whether ⌘⇧L, the only way back out of click-through, reaches the app.
+    pub release_shortcut: ReleaseShortcut,
+}
+
+/// Whether the system took the global shortcut that turns click-through off.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ReleaseShortcut {
+    /// Not asked for: headless runs, and windows that aren't ready yet.
+    #[default]
+    Unregistered,
+    Registered,
+    /// The system refused it, for this reason.
+    Failed(String),
 }
 
 impl WindowMode {
@@ -448,15 +461,29 @@ impl AppState {
         }
     }
 
+    /// Turns click-through on or off. It only turns on while ⌘⇧L is registered, since that
+    /// shortcut is the only way back to a window that takes no clicks.
     pub fn toggle_click_through(&mut self) {
-        self.window.click_through = !self.window.click_through;
+        let on = !self.window.click_through;
+        if on {
+            let why = match &self.window.release_shortcut {
+                ReleaseShortcut::Registered => None,
+                ReleaseShortcut::Unregistered => Some("isn't registered".to_owned()),
+                ReleaseShortcut::Failed(error) => Some(format!("couldn't be registered: {error}")),
+            };
+            if let Some(why) = why {
+                self.toast(format!("Click-through stays off: ⌘⇧L, its way back, {why}"));
+                return;
+            }
+        }
         if let Some(handle) = &self.window.window_handle
-            && let Err(error) = handle.set_click_through(self.window.click_through)
+            && let Err(error) = handle.set_click_through(on)
         {
             self.toast(format!("Click-through failed: {error}"));
             return;
         }
-        self.toast(if self.window.click_through {
+        self.window.click_through = on;
+        self.toast(if on {
             "Clicks pass through · ⌘⇧L to take them back"
         } else {
             "The board takes clicks again"

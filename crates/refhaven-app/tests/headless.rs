@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use image::{ImageFormat, Rgb, RgbImage};
-use refhaven_app::{AppState, WindowMode};
+use refhaven_app::{AppState, ReleaseShortcut, WindowMode};
 use refhaven_core::{
     CanvasItem, CanvasItemKind, CanvasOp, CollectionId, Command, CommandOutcome, ItemId, Library,
     MAX_IMAGE_BYTES, NoteColor, Radians, RefId, RefRecord,
@@ -87,8 +87,13 @@ fn library_with_references(count: usize) -> (TempDir, CollectionId) {
 
 /// The app over the library in `dir`, every image decoded and the first frames drawn.
 fn open_app(dir: &Path) -> Runtime<AppState> {
+    open_app_in(dir, WindowMode::normal())
+}
+
+/// `open_app` with the window in `mode`. Images that fail to decode are left failed.
+fn open_app_in(dir: &Path, mode: WindowMode) -> Runtime<AppState> {
     let library = Library::open(dir).expect("open library");
-    let mut state = AppState::open(library, WindowMode::normal()).expect("open app");
+    let mut state = AppState::open(library, mode).expect("open app");
     state.connect_images(Arc::new(|| {}));
     let mut rt = refhaven_app::runtime(state, VIEWPORT, Env::new(true, SCALE));
     settle_images(&mut rt);
@@ -1059,4 +1064,50 @@ fn an_image_that_wont_decode_says_so_apart_from_a_missing_one() {
     let texts = shown_texts(&rt);
     assert!(texts.iter().any(|t| t == "Can't decode image"), "{texts:?}");
     assert!(texts.iter().any(|t| t == "Missing image"), "{texts:?}");
+}
+
+#[test]
+fn click_through_waits_for_the_shortcut_that_turns_it_off() {
+    let (dir, _) = library_with_references(0);
+    let mut rt = open_app_in(dir.path(), WindowMode::overlay());
+
+    click_key(&mut rt, "click-through");
+    assert!(
+        !rt.state.window.click_through,
+        "no way back, so no click-through"
+    );
+    assert!(toast_text(&rt).contains("⌘⇧L"), "{}", toast_text(&rt));
+
+    rt.state.window.release_shortcut =
+        ReleaseShortcut::Failed("shortcut is already registered".into());
+    click_key(&mut rt, "click-through");
+    assert!(!rt.state.window.click_through);
+    assert!(
+        toast_text(&rt).contains("shortcut is already registered"),
+        "{}",
+        toast_text(&rt)
+    );
+
+    rt.state.window.release_shortcut = ReleaseShortcut::Registered;
+    click_key(&mut rt, "click-through");
+    assert!(rt.state.window.click_through);
+    click_key(&mut rt, "click-through");
+    assert!(!rt.state.window.click_through);
+}
+
+#[test]
+fn space_pan_lets_go_when_the_window_loses_focus_or_on_escape() {
+    let (dir, _) = library_with_references(1);
+    let mut rt = open_app(dir.path());
+    rt.window_focus(true);
+    type_text(&mut rt, " ");
+    assert!(rt.state.ui.space_held);
+    rt.window_focus(false);
+    frames(&mut rt, 2);
+    assert!(!rt.state.ui.space_held, "the key-up went to another window");
+
+    rt.window_focus(true);
+    type_text(&mut rt, " ");
+    key(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.ui.space_held);
 }
