@@ -2,8 +2,11 @@
 //! source, tags, facts and collections, and the trash.
 //!
 //! The inspector edits the library directly. A field saves when Return submits it, when it
-//! loses focus, and when the viewer moves on, and what the library refuses stays unsaved with
-//! the reason in a toast.
+//! loses focus, and when the viewer moves on. What the library refuses stays in its field with
+//! the reason in a toast, and holds the viewer open until it is put right.
+//!
+//! Each field saves only what was typed into it. One left alone follows the library instead, so
+//! what another writer stored there while the viewer was open is shown, never written over.
 
 use refhaven_core::{Command, CommandOutcome, CoreError, Library, RefDetail, RefId, RefRecord};
 use rune::{
@@ -46,6 +49,46 @@ impl Field {
             Self::SourceUrl => "Couldn't save the source",
         }
     }
+
+    /// The field's value in `record`. A note or source the ref doesn't have is empty.
+    fn held(self, record: &RefRecord) -> &str {
+        match self {
+            Self::Name => &record.name,
+            Self::Note => record.note.as_deref().unwrap_or_default(),
+            Self::SourceUrl => record.source_url.as_deref().unwrap_or_default(),
+        }
+    }
+}
+
+/// One of the inspector's saved fields: its text as edited, and the library's value that the
+/// text was last loaded from.
+#[derive(Default)]
+pub(crate) struct Draft {
+    pub(crate) edit: TextEdit,
+    loaded: String,
+}
+
+impl Draft {
+    fn of(value: &str) -> Self {
+        Self {
+            edit: TextEdit::new(value),
+            loaded: value.to_owned(),
+        }
+    }
+
+    /// The text to save, if it was edited since it was loaded.
+    fn edited(&self) -> Option<&str> {
+        let typed = self.edit.text.trim();
+        (typed != self.loaded).then_some(typed)
+    }
+
+    /// Takes the library's `value`. Text that already reads as it stays as typed, caret and all.
+    fn load(&mut self, value: &str) {
+        if self.edit.text.trim() != value {
+            self.edit = TextEdit::new(value);
+        }
+        self.loaded = value.to_owned();
+    }
 }
 
 /// The ref the viewer shows: its record as the library holds it, and its pixels.
@@ -59,9 +102,8 @@ struct Shown {
 #[derive(Default)]
 pub struct Viewer {
     shown: Option<Shown>,
-    pub name: TextEdit,
-    pub note: TextEdit,
-    pub source_url: TextEdit,
+    /// The saved fields, in `Field::ALL`'s order.
+    drafts: [Draft; 3],
     /// The tag being typed, not yet added.
     pub tag: TextEdit,
 }
@@ -78,6 +120,14 @@ impl Viewer {
         self.shown.as_ref().map(|shown| &shown.image)
     }
 
+    fn draft(&self, field: Field) -> &Draft {
+        &self.drafts[field as usize]
+    }
+
+    pub(crate) fn draft_mut(&mut self, field: Field) -> &mut Draft {
+        &mut self.drafts[field as usize]
+    }
+
     pub(crate) fn open(
         &mut self,
         library: &Library,
@@ -86,9 +136,7 @@ impl Viewer {
     ) -> Result<(), CoreError> {
         let detail = library.get_ref(ref_id)?;
         let record = &detail.record;
-        self.name = TextEdit::new(record.name.clone());
-        self.note = TextEdit::new(record.note.clone().unwrap_or_default());
-        self.source_url = TextEdit::new(record.source_url.clone().unwrap_or_default());
+        self.drafts = Field::ALL.map(|field| Draft::of(field.held(record)));
         self.tag = TextEdit::new("");
         self.shown = Some(Shown {
             image: decode(images, record),
@@ -101,34 +149,38 @@ impl Viewer {
         self.shown = None;
     }
 
-    /// Writes `field` to the library if its text, trimmed, differs from what the library holds.
-    /// An empty note or source clears it.
+    /// Writes `field` to the library if its text, trimmed, was edited since it was loaded. An
+    /// empty note or source clears it. What the library refuses stays in the field.
     pub(crate) fn save(&mut self, library: &mut Library, field: Field) -> Result<(), CoreError> {
-        let Some(shown) = &mut self.shown else {
+        let Some(shown) = &self.shown else {
             return Ok(());
         };
-        let record = &shown.detail.record;
-        let (typed, held) = match field {
-            Field::Name => (&self.name, record.name.as_str()),
-            Field::Note => (&self.note, record.note.as_deref().unwrap_or_default()),
-            Field::SourceUrl => (
-                &self.source_url,
-                record.source_url.as_deref().unwrap_or_default(),
-            ),
-        };
-        let typed = typed.text.trim();
-        if typed == held {
+        let Some(typed) = self.draft(field).edited() else {
             return Ok(());
-        }
+        };
         let unless_empty = || (!typed.is_empty()).then(|| typed.to_owned());
         let outcome = library.apply(Command::UpdateRef {
-            id: record.id,
+            id: shown.detail.record.id,
             name: (field == Field::Name).then(|| typed.to_owned()),
             note: (field == Field::Note).then(unless_empty),
             source_url: (field == Field::SourceUrl).then(unless_empty),
         })?;
-        shown.detail.record = updated(outcome);
+        self.hold(updated(outcome), Some(field));
         Ok(())
+    }
+
+    /// Takes the shown ref's record as the library now holds it. The field just `saved` and
+    /// every field left alone take its values. A field with an edit of its own keeps it.
+    fn hold(&mut self, record: RefRecord, saved: Option<Field>) {
+        let Some(shown) = &mut self.shown else {
+            return;
+        };
+        for (field, draft) in Field::ALL.into_iter().zip(&mut self.drafts) {
+            if saved == Some(field) || draft.edited().is_none() {
+                draft.load(field.held(&record));
+            }
+        }
+        shown.detail.record = record;
     }
 
     /// Adds the typed tag to the shown ref and empties the field. A blank field adds nothing.
@@ -165,7 +217,7 @@ impl Viewer {
         library: &mut Library,
         trashed: bool,
     ) -> Result<(), CoreError> {
-        let Some(shown) = &mut self.shown else {
+        let Some(shown) = &self.shown else {
             return Ok(());
         };
         let id = shown.detail.record.id;
@@ -174,7 +226,7 @@ impl Viewer {
         } else {
             Command::RestoreRef { id }
         })?;
-        shown.detail.record = updated(outcome);
+        self.hold(updated(outcome), None);
         Ok(())
     }
 }
@@ -336,28 +388,19 @@ fn inspector(viewer: &Viewer, detail: &RefDetail) -> El {
                 .gap(18.0)
                 .child(section(
                     "Name",
-                    saved_field(&viewer.name, VIEWER_NAME, "Name", Field::Name)
-                        .single_line()
-                        .on_edit(|s: &mut AppState| &mut s.viewer_mut().name),
+                    saved_field(viewer, VIEWER_NAME, "Name", Field::Name).single_line(),
                 ))
                 .child(section(
                     "Note",
-                    saved_field(&viewer.note, VIEWER_NOTE, "Note", Field::Note)
+                    saved_field(viewer, VIEWER_NOTE, "Note", Field::Note)
                         .min_h(72.0)
-                        .placeholder("Add a note", theme::text_muted())
-                        .on_edit(|s: &mut AppState| &mut s.viewer_mut().note),
+                        .placeholder("Add a note", theme::text_muted()),
                 ))
                 .child(section(
                     "Source",
-                    saved_field(
-                        &viewer.source_url,
-                        VIEWER_SOURCE,
-                        "Source URL",
-                        Field::SourceUrl,
-                    )
-                    .single_line()
-                    .placeholder("https://", theme::text_muted())
-                    .on_edit(|s: &mut AppState| &mut s.viewer_mut().source_url),
+                    saved_field(viewer, VIEWER_SOURCE, "Source URL", Field::SourceUrl)
+                        .single_line()
+                        .placeholder("https://", theme::text_muted()),
                 ))
                 .child(section("Tags", tags(viewer, detail)))
                 .child(section("Info", info(record)))
@@ -375,10 +418,11 @@ fn section(title: &'static str, body: El) -> El {
         .child(body)
 }
 
-/// A field of the inspector that saves `saves` when Return submits it or focus leaves it.
-fn saved_field(edit: &TextEdit, key: &'static str, label: &'static str, saves: Field) -> El {
-    field(edit, key, label)
+/// The inspector's field for `saves`, which it saves when Return submits it or focus leaves it.
+fn saved_field(viewer: &Viewer, key: &'static str, label: &'static str, saves: Field) -> El {
+    field(&viewer.draft(saves).edit, key, label)
         .w_full()
+        .on_edit(move |s: &mut AppState| &mut s.viewer_mut().draft_mut(saves).edit)
         .on_submit(move |s: &mut AppState, tx| {
             s.save_viewer_field(saves);
             tx.instant();

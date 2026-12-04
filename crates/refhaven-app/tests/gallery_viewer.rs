@@ -287,6 +287,16 @@ fn drag_image(rt: &mut Runtime<AppState>, id: RefId, to: ScreenPt) {
     frames(rt, 2);
 }
 
+/// What the text field `key` shows.
+fn field_text(rt: &Runtime<AppState>, key: &str) -> String {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+        .unwrap_or_else(|| panic!("{key} is on screen"))
+        .text
+        .unwrap_or_default()
+}
+
 fn toast_text(rt: &Runtime<AppState>) -> String {
     rt.state
         .ui
@@ -762,6 +772,128 @@ fn an_edit_still_in_its_field_is_saved_when_the_viewer_moves_on() {
         fixture.stored(fern).record.name,
         "Fern in shade",
         "closing the app saves the field as it stands"
+    );
+}
+
+/// The name, note and source SQLite holds for `id`.
+fn stored_fields(fixture: &Fixture, id: RefId) -> (String, Option<String>, Option<String>) {
+    let record = fixture.stored(id).record;
+    (record.name, record.note, record.source_url)
+}
+
+#[test]
+fn saving_one_field_keeps_what_another_writer_stored_in_the_others() {
+    let fixture = Fixture::new();
+    let mut rt = fixture.open();
+    let fern = fixture.id("Green fern");
+    click_key(&mut rt, "view-library");
+    click_key(&mut rt, &card_key(fern));
+    assert_eq!(field_text(&rt, VIEWER_NOTE), "Shade garden reference");
+
+    // The CLI rewrites the note and adds a source while the viewer shows the ref.
+    let (cli_note, cli_source) = ("Moved to the north bed", "https://example.com/ferns");
+    fixture
+        .library()
+        .apply(Command::UpdateRef {
+            id: fern,
+            name: None,
+            note: Some(Some(cli_note.to_owned())),
+            source_url: Some(Some(cli_source.to_owned())),
+        })
+        .expect("the CLI's edit");
+    let both = |name: &str| {
+        (
+            name.to_owned(),
+            Some(cli_note.to_owned()),
+            Some(cli_source.to_owned()),
+        )
+    };
+
+    click_key(&mut rt, VIEWER_NAME);
+    retype(&mut rt, "Fern in shade");
+    key(&mut rt, Key::Enter);
+    assert_eq!(stored_fields(&fixture, fern), both("Fern in shade"));
+    assert_eq!(
+        (field_text(&rt, VIEWER_NOTE), field_text(&rt, VIEWER_SOURCE)),
+        (cli_note.to_owned(), cli_source.to_owned()),
+        "the fields left alone show what the CLI stored"
+    );
+
+    // Leaving the viewer saves every edited field, and only those.
+    retype(&mut rt, "Fern, north bed");
+    click_key(&mut rt, "view-library");
+    assert_eq!(*rt.state.view(), ViewMode::Gallery(GalleryScope::Library));
+    assert_eq!(stored_fields(&fixture, fern), both("Fern, north bed"));
+}
+
+#[test]
+fn an_edit_in_one_field_outlasts_the_save_of_another() {
+    let fixture = Fixture::new();
+    let mut rt = fixture.open();
+    let fern = fixture.id("Green fern");
+    click_key(&mut rt, "view-library");
+    click_key(&mut rt, &card_key(fern));
+
+    // A source the library refuses stays in its field, unsaved, while the name saves.
+    click_key(&mut rt, VIEWER_SOURCE);
+    type_text(&mut rt, "ferns.example");
+    click_key(&mut rt, VIEWER_NAME);
+    retype(&mut rt, "Fern in shade");
+    key(&mut rt, Key::Enter);
+    assert_eq!(
+        stored_fields(&fixture, fern),
+        (
+            "Fern in shade".to_owned(),
+            Some("Shade garden reference".to_owned()),
+            None
+        )
+    );
+    assert_eq!(field_text(&rt, VIEWER_SOURCE), "ferns.example");
+}
+
+#[test]
+fn a_field_the_library_refuses_holds_the_viewer_open_on_its_draft() {
+    let fixture = Fixture::new();
+    let mut rt = fixture.open();
+    let dune = fixture.id("Yellow dune");
+    click_key(&mut rt, "view-library");
+    click_key(&mut rt, &card_key(dune));
+    let refused =
+        "Couldn't save the source: invalid source_url: must be an http:// or https:// URL";
+    let held = |rt: &Runtime<AppState>, leaving: &str| {
+        assert_eq!(viewing(rt).0, dune, "{leaving} stays in the viewer");
+        assert_eq!(toast_text(rt), refused, "{leaving} says why");
+        assert_eq!(
+            field_text(rt, VIEWER_SOURCE),
+            "javascript:alert(1)",
+            "{leaving} keeps the draft"
+        );
+        assert_eq!(fixture.stored(dune).record.source_url, None);
+    };
+
+    click_key(&mut rt, VIEWER_SOURCE);
+    type_text(&mut rt, "javascript:alert(1)");
+    click_key(&mut rt, "view-library");
+    held(&rt, "Library");
+
+    // So do the ways on to another image and back out, and closing the window.
+    rt.state.ui.status_toast = None;
+    key(&mut rt, Key::Right);
+    held(&rt, "the next image");
+    rt.state.ui.status_toast = None;
+    click_key(&mut rt, "viewer-back");
+    held(&rt, "Back");
+    rt.state.ui.status_toast = None;
+    assert!(!rt.state.flush(), "a close or a quit is put off");
+    held(&rt, "closing");
+
+    click_key(&mut rt, VIEWER_SOURCE);
+    retype(&mut rt, "https://example.com/dunes");
+    click_key(&mut rt, "view-library");
+    assert_eq!(*rt.state.view(), ViewMode::Gallery(GalleryScope::Library));
+    assert_eq!(
+        fixture.stored(dune).record.source_url.as_deref(),
+        Some("https://example.com/dunes")
     );
 }
 

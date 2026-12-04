@@ -3,10 +3,12 @@
 //! `view`, `poll`, `on_key` and `setup` are the app's Rune hooks. Integration tests drive the
 //! same hooks through `runtime`, so they exercise the real app.
 
+mod animation;
 mod app;
 mod canvas;
 mod chrome;
 mod gallery;
+mod mips;
 mod quad_pass;
 mod theme;
 mod viewer;

@@ -2,26 +2,31 @@
 //! app's own, recorded inside Rune's pass at an effect slot. A quad carries its turn, flips, crop,
 //! opacity and grayscale, so no image needs an offscreen layer.
 //!
+//! Each texture holds one `Source`: a blob's pixels with every mip level, or only the part of
+//! them a crop keeps, so that no level of a cropped image blends in what the crop cut away. An
+//! animated image's textures are made again for each frame the app's `Playback` shows.
+//!
 //! The view and the pass agree through the canvas's visible items in paint order. The view splits
 //! them into `Layer`s and mounts one effect slot per run of images, whose payload is the run's
 //! range of those items. The pass draws the images in that range, so a note between two images
 //! still paints between them.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::LazyLock;
 
 use bytemuck::{Pod, Zeroable};
 use refhaven_scene::{
     BlobHash, Camera, CanvasItem, CanvasItemKind, Interaction, NormalizedRect, Obb,
     uncropped_world_box, world_to_screen,
 };
-use rune::color::{srgb_decode, srgb_encode};
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::render::EffectSite;
 use rune::{Anim, El, Image, wgpu};
 
+use crate::animation;
 use crate::app::{AppState, ViewMode};
+use crate::mips::{Level, Part};
 
 /// How far past the window's edges items still mount, so a pan doesn't reveal empty space.
 pub(crate) const CULL_MARGIN_PX: f32 = 96.0;
@@ -29,8 +34,8 @@ pub(crate) const CULL_MARGIN_PX: f32 = 96.0;
 const SLOT: u32 = 1;
 /// How much of its opacity the whole image keeps behind the part a crop shows, while cropping.
 const GHOST_OPACITY: f32 = 0.3;
-/// How many steps of linear light `ENCODE` holds.
-const ENCODE_STEPS: usize = 4096;
+/// The UVs of a whole texture, at its top-left and bottom-right corners.
+const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 /// One step of the canvas's paint order.
 pub(crate) enum Layer<'a> {
@@ -75,6 +80,34 @@ fn decoded<'a>(s: &'a AppState, item: &CanvasItem) -> Option<(BlobHash, &'a Imag
         .filter(|(_, image)| image.is_ready() && image.error().is_none())
 }
 
+/// What a quad samples: a blob's pixels, or only the part of them a crop keeps.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Source {
+    blob: BlobHash,
+    /// The crop's x, y, width and height, as their bits.
+    crop: Option<[u32; 4]>,
+}
+
+impl Source {
+    /// What `item`, an image of `blob`, draws from. One being cropped draws from the whole
+    /// picture, as its ghost does: its crop changes with every move of a handle.
+    fn of(blob: BlobHash, item: &CanvasItem, cropping: bool) -> Self {
+        let crop = match item.kind {
+            CanvasItemKind::Image { crop, .. } if !cropping => crop,
+            _ => None,
+        };
+        Self {
+            blob,
+            crop: crop.map(|crop| [crop.x, crop.y, crop.w, crop.h].map(f32::to_bits)),
+        }
+    }
+
+    fn crop(&self) -> Option<NormalizedRect> {
+        let [x, y, w, h] = self.crop?.map(f32::from_bits);
+        Some(NormalizedRect { x, y, w, h })
+    }
+}
+
 /// One image as the pass draws it.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -106,9 +139,15 @@ struct Place {
 }
 
 /// The quads that draw an image item: its box, over the dimmed whole image while it is cropped.
-fn push_quads(quads: &mut Vec<Quad>, item: &CanvasItem, camera: Camera, cropping: bool) {
+/// `shows` is the part of its texture the box shows, as UVs before any flip.
+fn push_quads(
+    quads: &mut Vec<Quad>,
+    item: &CanvasItem,
+    camera: Camera,
+    cropping: bool,
+    shows: [f32; 4],
+) {
     let CanvasItemKind::Image {
-        crop,
         flip_x,
         flip_y,
         grayscale,
@@ -118,13 +157,10 @@ fn push_quads(quads: &mut Vec<Quad>, item: &CanvasItem, camera: Camera, cropping
     else {
         return;
     };
-    let quad = |frame: Obb, shown: NormalizedRect, opacity: f32| {
+    let quad = |frame: Obb, [u0, v0, u1, v1]: [f32; 4], opacity: f32| {
         let center = world_to_screen(camera, frame.center);
         let (sin, cos) = frame.rotation.0.sin_cos();
-        let (u, v) = (
-            span(shown.x, shown.w, flip_x),
-            span(shown.y, shown.h, flip_y),
-        );
+        let (u, v) = (ends(u0, u1, flip_x), ends(v0, v1, flip_y));
         Quad {
             center: [center.x, center.y],
             half: [
@@ -138,109 +174,14 @@ fn push_quads(quads: &mut Vec<Quad>, item: &CanvasItem, camera: Camera, cropping
         }
     };
     if cropping && let Some(whole) = uncropped_world_box(item) {
-        quads.push(quad(whole, NormalizedRect::FULL, opacity * GHOST_OPACITY));
+        quads.push(quad(whole, WHOLE, opacity * GHOST_OPACITY));
     }
-    quads.push(quad(
-        item.obb(),
-        crop.unwrap_or(NormalizedRect::FULL),
-        opacity,
-    ));
+    quads.push(quad(item.obb(), shows, opacity));
 }
 
 /// Where a span of the source starts and ends across its box: backwards when flipped.
-fn span(start: f32, len: f32, flipped: bool) -> (f32, f32) {
-    if flipped {
-        (start + len, start)
-    } else {
-        (start, start + len)
-    }
-}
-
-/// sRGB bytes as linear light.
-static DECODE: LazyLock<[f32; 256]> =
-    LazyLock::new(|| std::array::from_fn(|byte| srgb_decode(byte as f32 / 255.0)));
-/// Linear light in `ENCODE_STEPS` steps as sRGB bytes. Fine enough that every byte `DECODE` takes
-/// comes back as itself, so a flat color keeps its exact value down the mip chain.
-static ENCODE: LazyLock<Vec<u8>> = LazyLock::new(|| {
-    (0..=ENCODE_STEPS)
-        .map(|step| (srgb_encode(step as f32 / ENCODE_STEPS as f32) * 255.0).round() as u8)
-        .collect()
-});
-
-/// One mip level: RGBA texels premultiplied in linear light and then sRGB-encoded, which is what
-/// an `Rgba8UnormSrgb` texture filters correctly.
-struct Level {
-    width: u32,
-    height: u32,
-    texels: Vec<u8>,
-}
-
-impl Level {
-    /// The first level, from straight-alpha sRGB texels.
-    fn premultiplied(width: u32, height: u32, mut texels: Vec<u8>) -> Self {
-        let (decode, encode) = (&*DECODE, &*ENCODE);
-        for [red, green, blue, alpha] in texels.as_chunks_mut::<4>().0 {
-            if *alpha == u8::MAX {
-                continue;
-            }
-            let coverage = f32::from(*alpha) / 255.0;
-            for channel in [red, green, blue] {
-                *channel = encoded(encode, decode[usize::from(*channel)] * coverage);
-            }
-        }
-        Self {
-            width,
-            height,
-            texels,
-        }
-    }
-
-    /// The next level down: each texel the average, in linear light, of the two by two above it.
-    /// An odd last column or row is left out, as the GPU's own level sizes round down.
-    fn halved(&self) -> Self {
-        let (decode, encode) = (&*DECODE, &*ENCODE);
-        let (width, height) = ((self.width / 2).max(1), (self.height / 2).max(1));
-        let last = self.width as usize - 1;
-        let mut texels = Vec::with_capacity(width as usize * height as usize * 4);
-        for y in 0..height {
-            let (top, bottom) = (self.row(2 * y), self.row(2 * y + 1));
-            for x in 0..width as usize {
-                let (left, right) = (2 * x * 4, (2 * x + 1).min(last) * 4);
-                let four = [
-                    &top[left..left + 4],
-                    &top[right..right + 4],
-                    &bottom[left..left + 4],
-                    &bottom[right..right + 4],
-                ];
-                for channel in 0..3 {
-                    let light: f32 = four
-                        .iter()
-                        .map(|texel| decode[usize::from(texel[channel])])
-                        .sum();
-                    texels.push(encoded(encode, light / 4.0));
-                }
-                let alpha: u32 = four.iter().map(|texel| u32::from(texel[3])).sum();
-                texels.push(((alpha + 2) / 4) as u8);
-            }
-        }
-        Self {
-            width,
-            height,
-            texels,
-        }
-    }
-
-    /// Row `y`'s texels, or the last row's when `y` is past it.
-    fn row(&self, y: u32) -> &[u8] {
-        let len = self.width as usize * 4;
-        let start = y.min(self.height - 1) as usize * len;
-        &self.texels[start..start + len]
-    }
-}
-
-/// Linear light, from 0 to 1, as an sRGB byte.
-fn encoded(encode: &[u8], light: f32) -> u8 {
-    encode[(light * ENCODE_STEPS as f32 + 0.5) as usize]
+fn ends(from: f32, to: f32, flipped: bool) -> (f32, f32) {
+    if flipped { (to, from) } else { (from, to) }
 }
 
 const SHADER: &str = r#"
@@ -331,8 +272,18 @@ struct Gpu {
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     /// The frame's quads.
     instances: wgpu::Buffer,
-    /// A mipmapped texture, bound with the sampler, for each blob the pass has drawn.
-    textures: HashMap<BlobHash, wgpu::BindGroup>,
+    /// A texture for each source the pass has drawn.
+    textures: HashMap<Source, Texture>,
+}
+
+/// A source's texels on the GPU with every mip level, bound with the sampler.
+struct Texture {
+    bound: wgpu::BindGroup,
+    /// The part of the texture a quad shows, as UVs: all of it, but for a crop that ends inside
+    /// a texel.
+    shows: [f32; 4],
+    /// The serial of the animation frame the texels are of. 0 for a still.
+    frame: u64,
 }
 
 impl Gpu {
@@ -382,18 +333,33 @@ impl Gpu {
         }
     }
 
-    /// A texture of `image`'s pixels with every mip level, or `None` if it has none to give.
+    /// A texture of `source`'s texels with every mip level, or `None` if `image` has none to
+    /// give. An animated image's are those of `playing`, the frame it shows.
     fn texture(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        source: &Source,
         image: &Image,
-    ) -> Option<wgpu::BindGroup> {
-        let (width, height, rgba) = image.to_rgba()?;
-        let mut level = Level::premultiplied(width, height, rgba);
+        playing: Option<&animation::Frame>,
+    ) -> Option<Texture> {
+        let whole = match playing {
+            Some(frame) => Cow::Borrowed(&frame.level),
+            None => {
+                let (width, height, rgba) = image.to_rgba()?;
+                Cow::Owned(Level::premultiplied(width, height, rgba))
+            }
+        };
+        let (mut level, shows) = match source.crop() {
+            Some(crop) => {
+                let part = Part::of(crop, whole.width, whole.height);
+                (Cow::Owned(whole.part(part.texels)), part.shows)
+            }
+            None => (whole, WHOLE),
+        };
         let limit = device.limits().max_texture_dimension_2d;
         while level.width.max(level.height) > limit {
-            level = level.halved();
+            level = Cow::Owned(level.halved());
         }
         let mips = level.width.max(level.height).ilog2() + 1;
         let extent = |level: &Level| wgpu::Extent3d {
@@ -413,7 +379,7 @@ impl Gpu {
         });
         for mip in 0..mips {
             if mip > 0 {
-                level = level.halved();
+                level = Cow::Owned(level.halved());
             }
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -432,7 +398,7 @@ impl Gpu {
             );
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bound = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("board image"),
             layout: &self.layout,
             entries: &[
@@ -445,7 +411,12 @@ impl Gpu {
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
             ],
-        }))
+        });
+        Some(Texture {
+            bound,
+            shows,
+            frame: playing.map_or(0, |frame| frame.serial),
+        })
     }
 
     fn pipeline(
@@ -511,7 +482,7 @@ impl Gpu {
         pass: &mut wgpu::RenderPass<'_>,
         site: &EffectSite<'_>,
         batch: Range<u32>,
-        shown: &[BlobHash],
+        shown: &[Source],
     ) {
         let [x, y, ..] = site.instance.rect;
         let place = Place {
@@ -527,7 +498,7 @@ impl Gpu {
             let Some(texture) = self.textures.get(&shown[index as usize]) else {
                 continue;
             };
-            pass.set_bind_group(0, texture, &[]);
+            pass.set_bind_group(0, &texture.bound, &[]);
             pass.draw(0..4, index..index + 1);
         }
     }
@@ -551,7 +522,8 @@ pub struct QuadCompositor {
 }
 
 impl QuadCompositor {
-    /// How many blobs have a texture on the GPU.
+    /// How many textures the pass keeps on the GPU: one for each blob the board shows, and one
+    /// more for each part of a blob that a crop keeps.
     pub fn textures(&self) -> usize {
         self.gpu.as_ref().map_or(0, |gpu| gpu.textures.len())
     }
@@ -564,8 +536,22 @@ impl Compositor<AppState> for QuadCompositor {
 
     fn render(&mut self, f: &mut Frame<'_, AppState>) {
         let state = &f.rt.state;
+        let scene = state.scene();
+        let cropping = match scene.interaction() {
+            Interaction::Cropping { id, .. } => Some(*id),
+            _ => None,
+        };
+        let source = |item: &CanvasItem| {
+            let (blob, image) = decoded(state, item)?;
+            Some((Source::of(blob, item, cropping == Some(item.id)), image))
+        };
         if let Some(gpu) = &mut self.gpu {
-            gpu.textures.retain(|hash, _| state.shows(hash));
+            let drawn_from: HashSet<Source> = scene
+                .items()
+                .values()
+                .filter_map(|item| Some(source(item)?.0))
+                .collect();
+            gpu.textures.retain(|source, _| drawn_from.contains(source));
         }
         // Only the board has images of its own to paint. A gallery or the viewer mounts no slot,
         // and a slot still leaving the tree as one of them comes in draws nothing.
@@ -588,31 +574,42 @@ impl Compositor<AppState> for QuadCompositor {
             Some(gpu) if gpu.key == key => gpu,
             stale => stale.insert(Gpu::new(device, key)),
         };
-        let scene = state.scene();
         let visible = scene.visible_items(CULL_MARGIN_PX);
-        let cropping = match scene.interaction() {
-            Interaction::Cropping { id, .. } => Some(*id),
-            _ => None,
-        };
         let mut quads = Vec::new();
-        // The blob each quad shows.
+        // What each quad samples.
         let mut shown = Vec::new();
         // The quads each slot draws, by the slot's place in the frame.
         let mut batches = Vec::new();
         for (slot, run) in runs {
             let first = quads.len() as u32;
             for item in visible.get(run).into_iter().flatten() {
-                let Some((hash, image)) = decoded(state, item) else {
+                let Some((source, image)) = source(item) else {
                     continue;
                 };
-                if !gpu.textures.contains_key(&hash) {
-                    let Some(texture) = gpu.texture(device, queue, image) else {
+                let playing = state.frame(&source.blob);
+                let frame = playing.map_or(0, |frame| frame.serial);
+                let drawn = gpu.textures.get(&source);
+                if drawn.is_none_or(|texture| texture.frame != frame) {
+                    let Some(texture) = gpu.texture(device, queue, &source, image, playing) else {
                         continue;
                     };
-                    gpu.textures.insert(hash, texture);
+                    gpu.textures.insert(source, texture);
                 }
-                push_quads(&mut quads, item, scene.camera(), cropping == Some(item.id));
-                shown.resize(quads.len(), hash);
+                // A cropped source's texture is the crop alone. Any other is the whole picture,
+                // of which the box shows its crop.
+                let shows = match (source.crop, &item.kind) {
+                    (Some(_), _) => gpu.textures[&source].shows,
+                    (
+                        None,
+                        CanvasItemKind::Image {
+                            crop: Some(crop), ..
+                        },
+                    ) => [crop.x, crop.y, crop.x + crop.w, crop.y + crop.h],
+                    (None, _) => WHOLE,
+                };
+                let cropping = cropping == Some(item.id);
+                push_quads(&mut quads, item, scene.camera(), cropping, shows);
+                shown.resize(quads.len(), source);
             }
             batches.push((slot, first..quads.len() as u32));
         }
@@ -640,35 +637,5 @@ impl Compositor<AppState> for QuadCompositor {
 
     fn draws_own(&self) -> bool {
         self.drew
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_srgb_byte_survives_the_trip_through_linear_light() {
-        for byte in 0..=u8::MAX {
-            assert_eq!(encoded(&ENCODE, DECODE[usize::from(byte)]), byte);
-        }
-    }
-
-    #[test]
-    fn halving_averages_two_by_two_and_keeps_a_flat_color() {
-        let flat = Level::premultiplied(5, 3, [40, 120, 200, 255].repeat(15));
-        let half = flat.halved();
-        assert_eq!((half.width, half.height), (2, 1));
-        assert_eq!(half.texels, [40, 120, 200, 255].repeat(2));
-
-        // Black beside white averages to half the light, which is brighter than half the bytes.
-        let checker = Level::premultiplied(2, 1, vec![0, 0, 0, 255, 255, 255, 255, 255]);
-        assert_eq!(checker.halved().texels, [188, 188, 188, 255]);
-    }
-
-    #[test]
-    fn a_translucent_texel_is_premultiplied_in_linear_light() {
-        let level = Level::premultiplied(2, 1, vec![255, 255, 255, 128, 200, 100, 50, 0]);
-        assert_eq!(level.texels, [188, 188, 188, 128, 0, 0, 0, 0]);
     }
 }

@@ -6,7 +6,7 @@ use refhaven_scene::{ArrangeMode, CanvasItemKind, Command, FlipAxis, Interaction
 use rune::{Color, Cursor, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text, text_input};
 
 use crate::app::{AppState, GalleryScope, ViewMode};
-use crate::canvas::{command, open_image_picker, open_pur_picker, reset_crop};
+use crate::canvas::{command, open_image_picker, open_pur_picker};
 use crate::theme;
 
 const PILL_H: f32 = 32.0;
@@ -391,7 +391,9 @@ fn selection_bar(s: &AppState) -> Option<El> {
         }));
     }
     if any_cropped {
-        bar = bar.child(button("sel-reset-crop", "Reset crop", reset_crop));
+        bar = bar.child(button("sel-reset-crop", "Reset crop", |s, tx| {
+            command(s, Command::ResetCrop, tx)
+        }));
     }
     if any_note {
         bar = bar.child(divider());
@@ -422,7 +424,9 @@ fn crop_bar() -> El {
         .child(button("crop-done", "Done", |s, tx| {
             command(s, Command::CommitCrop, tx)
         }))
-        .child(button("crop-reset", "Reset", reset_crop))
+        .child(button("crop-reset", "Reset", |s, tx| {
+            command(s, Command::ResetCrop, tx)
+        }))
         .child(button("crop-cancel", "Cancel", |s, tx| {
             command(s, Command::Cancel, tx)
         }))

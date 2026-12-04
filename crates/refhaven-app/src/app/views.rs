@@ -78,8 +78,8 @@ impl AppState {
         &mut self.viewer
     }
 
-    /// Shows `next`. Returns `false`, staying on the current view, when what is unsaved can't
-    /// be saved or the library can't be read.
+    /// Shows `next`. Returns `false`, staying on the current view with its drafts, when what is
+    /// unsaved can't be saved or the library can't be read.
     pub fn show(&mut self, next: ViewMode) -> bool {
         if next == self.view {
             return true;
@@ -266,16 +266,23 @@ impl AppState {
         self.refresh_gallery();
     }
 
-    /// Saves one of the inspector's fields if it differs from what the library holds.
-    pub fn save_viewer_field(&mut self, field: Field) {
+    /// Saves one of the inspector's fields if it was edited. Returns `false` when the library
+    /// refuses it, which leaves the field as typed and says why.
+    pub fn save_viewer_field(&mut self, field: Field) -> bool {
         let saved = self.viewer.save(&mut self.library, field);
+        let taken = saved.is_ok();
         self.report_failed(field.failure(), saved);
+        taken
     }
 
-    pub(super) fn save_viewer_fields(&mut self) {
+    /// Saves every edited field of the inspector. Returns whether the library took them all. One
+    /// it refuses doesn't keep the rest from saving.
+    pub(super) fn save_viewer_fields(&mut self) -> bool {
+        let mut all = true;
         for field in Field::ALL {
-            self.save_viewer_field(field);
+            all &= self.save_viewer_field(field);
         }
+        all
     }
 
     /// Adds the tag typed in the inspector to the ref in the viewer.
