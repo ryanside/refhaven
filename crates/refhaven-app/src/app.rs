@@ -3,7 +3,8 @@
 //! The scene engine owns every rule about items and gestures. This layer feeds it input, writes
 //! the deltas it returns to the library, and keeps the board's refs and pixels beside it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -140,6 +141,10 @@ pub struct AppState {
     saved_camera: Camera,
     /// When a moved camera is due to be written.
     camera_due: Option<f64>,
+    /// True only while `scene` reflects a loaded board from `library`.
+    board_loaded: bool,
+    /// Group parents stripped in memory because sibling members are in the trash.
+    preserved_parents: HashMap<ItemId, ItemId>,
     pub window: WindowMode,
     pub ui: Ui,
 }
@@ -151,6 +156,7 @@ impl AppState {
         let first = library.ensure_default_collection()?;
         let mut scene = SceneStore::new();
         scene.set_viewport(DEFAULT_VIEWPORT);
+        scene.set_camera(first.camera);
         let mut state = Self {
             collections: library.list_collections()?,
             library,
@@ -162,6 +168,8 @@ impl AppState {
             ready_images: 0,
             saved_camera: first.camera,
             camera_due: None,
+            board_loaded: false,
+            preserved_parents: HashMap::new(),
             window,
             ui: Ui::default(),
         };
@@ -225,25 +233,47 @@ impl AppState {
         if delta.is_empty() {
             return;
         }
-        let ops = delta
-            .mutations
-            .into_iter()
-            .map(|mutation| match mutation {
-                SceneMutation::Upsert(item) => CanvasOp::Upsert(item),
-                SceneMutation::Remove(id) => CanvasOp::Remove(id),
-            })
-            .collect();
+        let ops = self.canvas_ops_from_delta(delta);
         let result = self.library.apply(LibraryCommand::ApplyCanvas {
             collection_id: self.active,
             ops,
         });
         match result {
-            Ok(_) => self.sync_images(),
+            Ok(_) => {
+                self.prune_preserved_parents();
+                self.sync_images();
+            }
             Err(error) => {
                 self.report("Couldn't save the board", &error);
                 self.reload_board();
             }
         }
+    }
+
+    fn canvas_ops_from_delta(&self, delta: SceneDelta) -> Vec<CanvasOp> {
+        delta
+            .mutations
+            .into_iter()
+            .map(|mutation| match mutation {
+                SceneMutation::Upsert(mut item) => {
+                    if item.parent.is_none()
+                        && let Some(&group_id) = self.preserved_parents.get(&item.id)
+                    {
+                        item.parent = Some(group_id);
+                    }
+                    CanvasOp::Upsert(item)
+                }
+                SceneMutation::Remove(id) => CanvasOp::Remove(id),
+            })
+            .collect()
+    }
+
+    fn prune_preserved_parents(&mut self) {
+        self.preserved_parents.retain(|id, _| {
+            self.scene
+                .item(*id)
+                .is_some_and(|item| item.parent.is_none())
+        });
     }
 
     pub fn set_viewport(&mut self, viewport: (f32, f32)) {
@@ -385,7 +415,9 @@ impl AppState {
         if id == self.active {
             return;
         }
-        self.flush();
+        if !self.flush() {
+            return;
+        }
         if let Err(error) = self.load_board(id) {
             self.report("Couldn't open the collection", &error);
         }
@@ -393,9 +425,58 @@ impl AppState {
 
     /// Saves what is still only in memory: the note being typed and a view that hasn't
     /// settled. The window's close and quit hooks run it, and so does dropping the state.
-    pub fn flush(&mut self) {
-        self.dispatch(SceneInput::Command(refhaven_scene::Command::CommitNote));
+    /// Returns `false` if saving the active note draft failed (leaving the draft intact to retry).
+    pub fn flush(&mut self) -> bool {
+        if !self.board_loaded {
+            return true;
+        }
+        let note_saved = self.flush_editing_note();
         self.save_camera();
+        note_saved
+    }
+
+    /// Writes the active note draft to SQLite before ending edit mode. If SQLite refuses the
+    /// write (for example `BUSY`), the editor and draft stay intact so a later flush can retry.
+    fn flush_editing_note(&mut self) -> bool {
+        let Some(note_id) = self.ui.editing_note else {
+            return true;
+        };
+        self.sync_note_draft();
+        let Some(mut item) = self.scene.item(note_id).cloned() else {
+            self.ui.editing_note = None;
+            return true;
+        };
+        let is_empty = match &item.kind {
+            CanvasItemKind::Note { text, .. } => text.trim().is_empty(),
+            _ => false,
+        };
+        if item.parent.is_none()
+            && let Some(&group_id) = self.preserved_parents.get(&item.id)
+        {
+            item.parent = Some(group_id);
+        }
+        let op = if is_empty {
+            CanvasOp::Remove(note_id)
+        } else {
+            CanvasOp::Upsert(item)
+        };
+        match self.library.apply(LibraryCommand::ApplyCanvas {
+            collection_id: self.active,
+            ops: vec![op],
+        }) {
+            Ok(_) => {
+                let _ = self
+                    .scene
+                    .handle(SceneInput::Command(refhaven_scene::Command::CommitNote));
+                self.prune_preserved_parents();
+                self.track_note_editing();
+                true
+            }
+            Err(error) => {
+                self.report("Couldn't save the board", &error);
+                false
+            }
+        }
     }
 
     /// Creates a collection and switches to it.
@@ -417,14 +498,38 @@ impl AppState {
 
     fn load_board(&mut self, id: CollectionId) -> Result<(), CoreError> {
         let snapshot = self.library.load_canvas(id)?;
+        let stored_groups: HashSet<ItemId> = snapshot
+            .items
+            .iter()
+            .filter(|item| item.is_group())
+            .map(|item| item.id)
+            .collect();
+        let stored_parents: Vec<(ItemId, ItemId)> = snapshot
+            .items
+            .iter()
+            .filter_map(|item| {
+                let parent = item.parent?;
+                stored_groups.contains(&parent).then_some((item.id, parent))
+            })
+            .collect();
+
         self.active = id;
         self.refs = snapshot.refs;
         self.ui.editing_note = None;
         self.ui.hovered_group = None;
         self.scene.load_items(snapshot.items);
+        self.preserved_parents = stored_parents
+            .into_iter()
+            .filter(|(item_id, _)| {
+                self.scene
+                    .item(*item_id)
+                    .is_some_and(|item| item.parent.is_none())
+            })
+            .collect();
         self.scene.set_camera(snapshot.collection.camera);
         self.saved_camera = snapshot.collection.camera;
         self.camera_due = None;
+        self.board_loaded = true;
         self.sync_images();
         Ok(())
     }
@@ -435,13 +540,35 @@ impl AppState {
         let camera = self.scene.camera();
         match self.load_board(self.active) {
             Ok(()) => self.scene.set_camera(camera),
-            Err(error) => self.report("Couldn't reload the board", &error),
+            Err(error) => {
+                self.report("Couldn't reload the board", &error);
+                if let Ok(collections) = self.library.list_collections() {
+                    self.collections = collections;
+                    if let Some(first) = self.collections.first()
+                        && self.load_board(first.id).is_ok()
+                    {
+                        return;
+                    }
+                }
+                self.board_loaded = false;
+                self.refs.clear();
+                self.decoded.clear();
+                self.ready_images = 0;
+                self.preserved_parents.clear();
+                self.ui.editing_note = None;
+                self.ui.hovered_group = None;
+                self.scene.load_items(Vec::new());
+                self.camera_due = None;
+            }
         }
     }
 
     /// Writes the camera if it moved since the last write.
     pub fn save_camera(&mut self) {
         self.camera_due = None;
+        if !self.board_loaded {
+            return;
+        }
         let camera = self.scene.camera();
         if camera == self.saved_camera {
             return;
@@ -591,7 +718,7 @@ impl AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
-        self.flush();
+        let _ = self.flush();
     }
 }
 
@@ -608,7 +735,8 @@ fn decode(images: &ImageCache, record: &RefRecord) -> Image {
     images.file_scaled_with_limits(&record.blob_path, MAX_DRAWN_SIDE as f32, 1.0, limits)
 }
 
-/// Reads an image file, turning one over the library's size limit away before reading it.
+/// Reads an image file, turning one over the library's size limit away before reading it and
+/// bounding the read itself so a file that grows mid-read cannot exceed the limit in memory.
 fn read_image_file(path: &Path) -> Result<Vec<u8>, CoreError> {
     let byte_size = std::fs::metadata(path)?.len();
     if byte_size > MAX_IMAGE_BYTES as u64 {
@@ -617,7 +745,18 @@ fn read_image_file(path: &Path) -> Result<Vec<u8>, CoreError> {
             max_bytes: MAX_IMAGE_BYTES,
         });
     }
-    Ok(std::fs::read(path)?)
+    let file = std::fs::File::open(path)?;
+    let cap = usize::try_from(byte_size).unwrap_or(MAX_IMAGE_BYTES);
+    let mut bytes = Vec::with_capacity(cap.min(MAX_IMAGE_BYTES));
+    file.take(MAX_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(CoreError::ImageTooLarge {
+            byte_size: bytes.len(),
+            max_bytes: MAX_IMAGE_BYTES,
+        });
+    }
+    Ok(bytes)
 }
 
 /// What an import saved, and how many files it turned away and why.

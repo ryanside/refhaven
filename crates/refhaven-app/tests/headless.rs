@@ -9,8 +9,8 @@ use std::sync::Arc;
 use image::{ImageFormat, Rgb, RgbImage};
 use refhaven_app::{AppState, ReleaseShortcut, WindowMode};
 use refhaven_core::{
-    CanvasItem, CanvasItemKind, CanvasOp, CollectionId, Command, CommandOutcome, ItemId, Library,
-    MAX_IMAGE_BYTES, NoteColor, Radians, RefId, RefRecord,
+    Camera, CanvasItem, CanvasItemKind, CanvasOp, CollectionId, Command, CommandOutcome, ItemId,
+    Library, MAX_IMAGE_BYTES, NoteColor, Radians, RefId, RefRecord,
 };
 use refhaven_scene::hit::frame_handles;
 use refhaven_scene::{
@@ -1110,4 +1110,210 @@ fn space_pan_lets_go_when_the_window_loses_focus_or_on_escape() {
     type_text(&mut rt, " ");
     key(&mut rt, Key::Escape, Mods::default());
     assert!(!rt.state.ui.space_held);
+}
+
+#[test]
+fn failed_flush_keeps_active_note_draft_so_a_later_flush_saves_it() {
+    let (dir, inbox) = library_with_references(0);
+    let mut rt = open_app(dir.path());
+    type_text(&mut rt, "n");
+    type_text(&mut rt, "Do not lose this draft");
+    frames(&mut rt, 2);
+
+    let note_id = rt.state.ui.editing_note.expect("note is being edited");
+    let conflict_item = rt
+        .state
+        .scene()
+        .item(note_id)
+        .expect("note in scene")
+        .clone();
+    let mut other = Library::open(dir.path()).expect("second connection");
+    let second = create_collection(&mut other, "Detour");
+    other
+        .apply(Command::ApplyCanvas {
+            collection_id: second,
+            ops: vec![CanvasOp::Upsert(conflict_item)],
+        })
+        .expect("claim note id on second collection so inbox upsert fails");
+
+    assert!(
+        !rt.state.flush(),
+        "first flush fails while note id lives elsewhere"
+    );
+    assert_eq!(
+        rt.state.ui.editing_note,
+        Some(note_id),
+        "editor stays open when flush fails"
+    );
+    assert_eq!(rt.state.ui.note_draft.text, "Do not lose this draft");
+
+    other
+        .apply(Command::ApplyCanvas {
+            collection_id: second,
+            ops: vec![CanvasOp::Remove(note_id)],
+        })
+        .expect("clear conflict on second collection");
+    assert!(
+        rt.state.flush(),
+        "retry flush succeeds with the preserved draft"
+    );
+    assert_eq!(rt.state.ui.editing_note, None);
+
+    let stored_note = other
+        .load_canvas(inbox)
+        .expect("reload inbox")
+        .items
+        .into_iter()
+        .find(|i| i.id == note_id)
+        .expect("saved note exists");
+    assert!(
+        matches!(&stored_note.kind, CanvasItemKind::Note { text, .. } if text == "Do not lose this draft"),
+        "stored note kept the draft: {stored_note:?}"
+    );
+}
+
+#[test]
+fn moving_a_surviving_note_while_its_grouped_image_is_trashed_keeps_the_group() {
+    let (dir, inbox) = library_with_references(1);
+    let mut rt = open_app(dir.path());
+    type_text(&mut rt, "n");
+    type_text(&mut rt, "Grouped note");
+    key(&mut rt, Key::Escape, Mods::default());
+    frames(&mut rt, 2);
+
+    shortcut(&mut rt, 'a', false);
+    shortcut(&mut rt, 'g', false);
+    frames(&mut rt, 2);
+    assert_eq!(
+        rt.state
+            .scene()
+            .items()
+            .values()
+            .filter(|i| i.is_group())
+            .count(),
+        1,
+        "group created before trashing"
+    );
+
+    let image_ref = ref_of(&images_by_name(&rt)[0].1);
+    let note_id = rt
+        .state
+        .scene()
+        .items()
+        .values()
+        .find(|i| matches!(i.kind, CanvasItemKind::Note { .. }))
+        .expect("note exists")
+        .id;
+    drop(rt);
+
+    let mut lib = Library::open(dir.path()).expect("open library");
+    lib.apply(Command::TrashRef { id: image_ref })
+        .expect("trash grouped image");
+    drop(lib);
+
+    let mut rt = open_app(dir.path());
+    let before = rt.state.scene().item(note_id).expect("note visible").center;
+    let at = on_screen(&rt, before);
+    drag(&mut rt, at, ScreenPt::new(at.x + 60.0, at.y + 40.0));
+    let after = rt.state.scene().item(note_id).expect("note moved").center;
+    assert!((after.x - before.x).abs() > 10.0, "note moved on screen");
+    drop(rt);
+
+    let mut lib = Library::open(dir.path()).expect("open library");
+    lib.apply(Command::RestoreRef { id: image_ref })
+        .expect("restore grouped image");
+    drop(lib);
+
+    let rt = open_app(dir.path());
+    let groups: Vec<_> = rt
+        .state
+        .scene()
+        .items()
+        .values()
+        .filter(|i| i.is_group())
+        .collect();
+    assert_eq!(groups.len(), 1, "the group survived editing the note");
+    let moved_note = rt.state.scene().item(note_id).expect("note still present");
+    assert_eq!(moved_note.parent, Some(groups[0].id));
+    assert!((moved_note.center.x - after.x).abs() < 1e-6);
+    assert_eq!(stored(dir.path(), inbox).len(), 3);
+}
+
+#[test]
+fn failed_reload_when_active_collection_vanishes_clears_rejected_edit_and_undo() {
+    let (dir, inbox) = library_with_references(1);
+    let mut rt = open_app(dir.path());
+
+    let mut other = Library::open(dir.path()).expect("second connection");
+    let fallback = create_collection(&mut other, "Fallback");
+    other
+        .apply(Command::DeleteCollection { id: inbox })
+        .expect("delete active collection externally");
+    drop(other);
+
+    shortcut(&mut rt, 'a', false);
+    key(&mut rt, Key::Delete, Mods::default());
+    frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.active_collection(),
+        fallback,
+        "switches to the surviving collection instead of keeping rejected edits"
+    );
+    assert!(rt.state.scene().items().is_empty());
+    assert!(!rt.state.scene().can_undo());
+}
+
+#[test]
+fn failed_open_on_corrupted_board_does_not_overwrite_saved_camera() {
+    let (dir, inbox) = library_with_references(1);
+    let saved_camera = Camera {
+        origin: WorldPt::new(240.0, -135.0),
+        zoom: 2.25,
+    };
+    let mut lib = Library::open(dir.path()).expect("open library");
+    lib.apply(Command::SaveCamera {
+        collection_id: inbox,
+        camera: saved_camera,
+    })
+    .expect("save custom camera");
+    let item = lib
+        .load_canvas(inbox)
+        .expect("load inbox")
+        .items
+        .into_iter()
+        .next()
+        .expect("one image item");
+    drop(lib);
+
+    let db_path = dir.path().join("library.sqlite3");
+    let bad_payload = format!(
+        r#"{{"kind":"image","ref_id":"{}","crop":{{"x":null,"y":0,"w":1,"h":1}},"flip_x":false,"flip_y":false,"grayscale":false,"opacity":1.0}}"#,
+        ref_of(&item)
+    );
+    let status = std::process::Command::new("sqlite3")
+        .arg(&db_path)
+        .arg(format!(
+            "UPDATE canvas_items SET payload_json = '{}' WHERE id = '{}';",
+            bad_payload.replace('\'', "''"),
+            item.id
+        ))
+        .status()
+        .expect("run sqlite3 to simulate legacy corrupt crop");
+    assert!(status.success());
+
+    let lib = Library::open(dir.path()).expect("open library");
+    assert!(
+        AppState::open(lib, WindowMode::normal()).is_err(),
+        "corrupted crop fails open cleanly"
+    );
+
+    let verify = Library::open(dir.path()).expect("reopen library");
+    assert_eq!(
+        verify
+            .get_collection(inbox)
+            .expect("collection intact")
+            .camera,
+        saved_camera,
+        "failed startup did not overwrite saved camera"
+    );
 }
