@@ -438,6 +438,107 @@ fn reset_shows_the_whole_image_about_the_same_center_and_undoes() {
     assert_eq!(store.item(id(1)), Some(&cropped));
 }
 
+/// A 200 by 100 image at (200, 200) showing the right three quarters of its pixels.
+fn cropped_image() -> CanvasItem {
+    let mut item = image(1, 225.0, 200.0, 150.0, 100.0);
+    if let CanvasItemKind::Image { crop, .. } = &mut item.kind {
+        *crop = Some(NormalizedRect::new(0.25, 0.0, 0.75, 1.0).unwrap());
+    }
+    item
+}
+
+#[test]
+fn a_reset_while_cropping_is_undone_by_cancel() {
+    let mut store = cropping(cropped_image());
+    let original = store.item(id(1)).unwrap().clone();
+
+    let reset = command(&mut store, Command::ResetCrop);
+
+    assert!(
+        reset.delta.is_empty(),
+        "a reset in crop mode writes nothing"
+    );
+    assert_eq!(crop_of(&store, 1), None);
+    assert_box(&store, 1, (200.0, 200.0), (200.0, 100.0));
+    assert!(matches!(store.interaction(), Interaction::Cropping { .. }));
+    assert!(!store.can_undo());
+
+    let cancelled = command(&mut store, Command::Cancel);
+
+    assert!(cancelled.delta.is_empty());
+    assert_eq!(store.item(id(1)), Some(&original));
+    assert_eq!(store.interaction(), &Interaction::Idle);
+    assert!(!store.can_undo());
+}
+
+#[test]
+fn a_reset_while_cropping_commits_as_one_undoable_edit() {
+    let mut store = cropping(cropped_image());
+    let original = store.item(id(1)).unwrap().clone();
+    command(&mut store, Command::ResetCrop);
+    let whole = store.item(id(1)).unwrap().clone();
+
+    let committed = command(&mut store, Command::CommitCrop);
+
+    assert_eq!(
+        committed.delta.mutations,
+        vec![SceneMutation::Upsert(whole.clone())]
+    );
+    assert_eq!(store.interaction(), &Interaction::Idle);
+
+    let undone = command(&mut store, Command::Undo);
+    assert_eq!(
+        undone.delta.mutations,
+        vec![SceneMutation::Upsert(original.clone())]
+    );
+    assert_eq!(store.item(id(1)), Some(&original));
+    assert!(!store.can_undo(), "the reset was the only edit");
+}
+
+#[test]
+fn a_reset_back_to_the_image_cropping_began_with_commits_nothing() {
+    let mut store = cropping(image(1, 200.0, 200.0, 200.0, 100.0));
+    drag(&mut store, (300.0, 200.0), (260.0, 200.0));
+    assert!(crop_of(&store, 1).is_some());
+
+    command(&mut store, Command::ResetCrop);
+    let committed = command(&mut store, Command::CommitCrop);
+
+    assert!(committed.delta.is_empty());
+    assert!(!store.can_undo());
+}
+
+#[test]
+fn entering_crop_mode_again_keeps_the_crop_being_edited() {
+    let mut store = cropping(cropped_image());
+    let original = store.item(id(1)).unwrap().clone();
+    command(&mut store, Command::ResetCrop);
+
+    // The app's Reset sends EnterCrop after ResetCrop, to stay in crop mode.
+    let entered = command(&mut store, Command::EnterCrop);
+
+    assert!(entered.delta.is_empty());
+    assert!(!store.can_undo());
+    let cancelled = command(&mut store, Command::Cancel);
+    assert!(cancelled.delta.is_empty());
+    assert_eq!(store.item(id(1)), Some(&original));
+    assert!(!store.can_undo());
+}
+
+#[test]
+fn a_reset_lets_go_of_the_handle_being_dragged() {
+    let mut store = cropping(image(1, 200.0, 200.0, 200.0, 100.0));
+    down(&mut store, 300.0, 200.0);
+    drag_to(&mut store, 260.0, 200.0);
+    assert!(crop_of(&store, 1).is_some());
+
+    command(&mut store, Command::ResetCrop);
+    drag_to(&mut store, 240.0, 200.0);
+
+    assert_eq!(crop_of(&store, 1), None, "the stale drag crops no more");
+    assert_box(&store, 1, (200.0, 200.0), (200.0, 100.0));
+}
+
 #[test]
 fn the_uncropped_box_is_the_whole_image_wherever_its_crop_shows() {
     let plain = image(1, 200.0, 200.0, 200.0, 100.0);

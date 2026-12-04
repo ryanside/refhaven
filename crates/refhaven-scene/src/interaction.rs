@@ -160,11 +160,14 @@ pub enum Command {
     AddNote(NoteColor),
     /// Saves the note being edited, as Mod+Enter does.
     CommitNote,
-    /// Starts cropping the one image in the selection.
+    /// Starts cropping the one image in the selection. Nothing changes when it is already the
+    /// image being cropped.
     EnterCrop,
     /// Saves the crop being edited as one undo entry.
     CommitCrop,
-    /// Shows every selected image whole again, each keeping its center.
+    /// Shows every selected image whole again, each keeping its center. While an image is being
+    /// cropped, widens its crop to the whole image instead, which is saved or cancelled with the
+    /// rest of the crop.
     ResetCrop,
     FitAll,
     ActualSize,
@@ -283,7 +286,7 @@ impl SceneStore {
             }
             Command::CommitNote | Command::CommitCrop => self.settle(),
             Command::EnterCrop => self.enter_crop(),
-            Command::ResetCrop => self.reset_crop_selected(),
+            Command::ResetCrop => self.reset_crop(),
             Command::Delete => self.remove_selected(),
             Command::SelectAll => {
                 let delta = self.settle();
@@ -336,13 +339,13 @@ impl SceneStore {
     }
 
     fn enter_crop(&mut self) -> SceneDelta {
+        if let Interaction::Cropping { id, .. } = self.interaction
+            && self.selected_image().is_some_and(|image| image.id == id)
+        {
+            return SceneDelta::default();
+        }
         let delta = self.settle();
-        let images: Vec<&CanvasItem> = self
-            .selected_items()
-            .filter(|item| matches!(item.kind, CanvasItemKind::Image { .. }))
-            .collect();
-        if let [image] = images[..] {
-            let before = image.clone();
+        if let Some(before) = self.selected_image().cloned() {
             self.interaction = Interaction::Cropping {
                 id: before.id,
                 before,
@@ -350,6 +353,35 @@ impl SceneStore {
             };
         }
         delta
+    }
+
+    /// The image in the selection, when it holds exactly one.
+    fn selected_image(&self) -> Option<&CanvasItem> {
+        let mut images = self
+            .selected_items()
+            .filter(|item| matches!(item.kind, CanvasItemKind::Image { .. }));
+        match (images.next(), images.next()) {
+            (Some(image), None) => Some(image),
+            _ => None,
+        }
+    }
+
+    /// Shows the selected images whole again as one edit. While an image is being cropped, it
+    /// instead widens that crop to the whole image, where its pixels already are, and lets go of
+    /// any handle held. Cropping goes on from the image it began with, so nothing is saved yet.
+    fn reset_crop(&mut self) -> SceneDelta {
+        let Interaction::Cropping { id, before, drag } = &mut self.interaction else {
+            return self.reset_crop_selected();
+        };
+        *drag = None;
+        let (id, full) = (*id, crop::uncropped_world_box(before));
+        self.modify(id, |item| {
+            if let (Some(full), CanvasItemKind::Image { crop, .. }) = (full, &mut item.kind) {
+                *crop = None;
+                item.set_obb(full);
+            }
+        });
+        SceneDelta::default()
     }
 
     fn pointer_down(
