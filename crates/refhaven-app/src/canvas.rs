@@ -16,6 +16,7 @@ use rune::{
 };
 
 use crate::app::AppState;
+use crate::chrome::dismiss_menu;
 use crate::quad_pass::{CULL_MARGIN_PX, Layer, layers, slot};
 use crate::theme;
 
@@ -491,7 +492,7 @@ fn pick_files(tx: &mut Tx, title: &str, kind: &str, extensions: &[&str]) {
 }
 
 /// Board shortcuts, for keys no focused control took.
-pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+pub(crate) fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let shift = ev.mods.shift;
     if ev.is_command('z') {
         command(s, if shift { Command::Redo } else { Command::Undo }, tx);
@@ -524,12 +525,13 @@ fn plain_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Escape => {
             s.ui.space_held = false;
-            if s.ui.collections_menu_open || s.ui.new_collection.is_some() {
-                s.ui.collections_menu_open = false;
-                s.ui.new_collection = None;
-            } else {
+            if !dismiss_menu(s) {
                 command(s, Command::Cancel, tx);
             }
+        }
+        Key::Tab if ev.mods == Mods::default() => {
+            s.toggle_gallery();
+            tx.instant();
         }
         Key::Enter if cropping => command(s, Command::CommitCrop, tx),
         Key::Delete | Key::Backspace => command(s, Command::Delete, tx),
@@ -544,6 +546,7 @@ fn plain_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "g" if ev.mods.alt => command(s, Command::ToggleGrayscale, tx),
             "c" if ev.mods.shift => reset_crop(s, tx),
             "c" => command(s, Command::EnterCrop, tx),
+            "i" if s.inspect_selected() => tx.instant(),
             _ => return false,
         },
         _ => return false,

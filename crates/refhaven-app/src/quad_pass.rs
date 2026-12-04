@@ -21,7 +21,7 @@ use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::render::EffectSite;
 use rune::{Anim, El, Image, wgpu};
 
-use crate::app::AppState;
+use crate::app::{AppState, ViewMode};
 
 /// How far past the window's edges items still mount, so a pan doesn't reveal empty space.
 pub(crate) const CULL_MARGIN_PX: f32 = 96.0;
@@ -567,9 +567,12 @@ impl Compositor<AppState> for QuadCompositor {
         if let Some(gpu) = &mut self.gpu {
             gpu.textures.retain(|hash, _| state.shows(hash));
         }
+        // Only the board has images of its own to paint. A gallery or the viewer mounts no slot,
+        // and a slot still leaving the tree as one of them comes in draws nothing.
+        let on_board = matches!(state.view(), ViewMode::Canvas);
         let runs: Vec<(u32, Range<usize>)> =
             f.rt.effect_slots()
-                .filter(|slot| slot.mark == SLOT)
+                .filter(|slot| on_board && slot.mark == SLOT)
                 .map(|slot| {
                     let [start, len, ..] = slot.data;
                     (slot.index, start as usize..(start + len) as usize)

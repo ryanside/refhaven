@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use refhaven_core::{
-    CanvasOp, CollectionRecord, Command as LibraryCommand, CommandOutcome, CoreError, Library,
-    MAX_IMAGE_BYTES, PurImportReport, RefRecord,
+    CanvasOp, CanvasSnapshot, CollectionRecord, Command as LibraryCommand, CommandOutcome,
+    CoreError, Library, MAX_IMAGE_BYTES, PurImportReport, RefRecord,
 };
 use refhaven_scene::{
     BlobHash, Camera, CanvasItem, CanvasItemKind, CollectionId, Command as SceneCommand,
@@ -19,6 +19,13 @@ use refhaven_scene::{
     screen_to_world,
 };
 use rune::{ClipboardContent, Image, ImageCache, ImageLimits, TextEdit, Waker, WindowHandle};
+
+use crate::gallery::Gallery;
+use crate::viewer::Viewer;
+
+mod views;
+
+pub use views::{GalleryScope, Step, ViewMode};
 
 /// How long the camera rests before its position is written, in seconds.
 pub const CAMERA_SETTLE_SECS: f64 = 0.5;
@@ -136,7 +143,8 @@ pub struct AppState {
     scene: SceneStore,
     images: ImageCache,
     decoded: HashMap<BlobHash, Image>,
-    /// How many of `decoded` the view last drew as ready.
+    /// How many of the images on show, on the board, in the gallery and in the viewer, the view
+    /// last drew as ready.
     ready_images: usize,
     /// The camera as the library last stored it for `active`.
     saved_camera: Camera,
@@ -146,6 +154,9 @@ pub struct AppState {
     board_loaded: bool,
     /// Group parents stripped in memory because sibling members are in the trash.
     preserved_parents: HashMap<ItemId, ItemId>,
+    view: ViewMode,
+    gallery: Gallery,
+    viewer: Viewer,
     pub window: WindowMode,
     pub ui: Ui,
 }
@@ -171,6 +182,9 @@ impl AppState {
             camera_due: None,
             board_loaded: false,
             preserved_parents: HashMap::new(),
+            view: ViewMode::Canvas,
+            gallery: Gallery::default(),
+            viewer: Viewer::default(),
             window,
             ui: Ui::default(),
         };
@@ -302,7 +316,7 @@ impl AppState {
         let mut imported = Imported::default();
         for image in images {
             let name = image.name.clone();
-            let outcome = self.save_image(image);
+            let outcome = self.save_image(image, None);
             imported.count(&name, outcome);
         }
         self.toast(imported.message());
@@ -322,10 +336,13 @@ impl AppState {
             for path in images {
                 let name = file_name(path);
                 let outcome = read_image_file(path).and_then(|bytes| {
-                    self.save_image(NamedImage {
-                        name: name.clone(),
-                        bytes,
-                    })
+                    self.save_image(
+                        NamedImage {
+                            name: name.clone(),
+                            bytes,
+                        },
+                        None,
+                    )
                 });
                 imported.count(&name, outcome);
             }
@@ -359,13 +376,19 @@ impl AppState {
         }
     }
 
-    fn save_image(&mut self, image: NamedImage) -> Result<RefRecord, CoreError> {
+    /// Saves an image to the library. With a collection, the library also places it on that
+    /// collection's board.
+    fn save_image(
+        &mut self,
+        image: NamedImage,
+        collection_id: Option<CollectionId>,
+    ) -> Result<RefRecord, CoreError> {
         let outcome = self.library.apply(LibraryCommand::SaveImage {
             bytes: image.bytes,
             name: image.name,
             note: None,
             source_url: None,
-            collection_id: None,
+            collection_id,
         })?;
         let CommandOutcome::ImageSaved { record, .. } = outcome else {
             unreachable!("saving an image answers ImageSaved, not {outcome:?}");
@@ -437,24 +460,34 @@ impl AppState {
         }
     }
 
-    /// Saves this board's open note and camera, and shows another collection.
+    /// Saves this board's open note and camera, and shows another collection: its gallery from
+    /// a collection's gallery, and its board from anywhere else.
     pub fn switch_collection(&mut self, id: CollectionId) {
         self.ui.collections_menu_open = false;
-        if id == self.active {
-            return;
+        if id != self.active {
+            if !self.flush() {
+                return;
+            }
+            if let Err(error) = self.load_board(id) {
+                self.report("Couldn't open the collection", &error);
+                return;
+            }
         }
-        if !self.flush() {
-            return;
-        }
-        if let Err(error) = self.load_board(id) {
-            self.report("Couldn't open the collection", &error);
-        }
+        let next = match self.view {
+            ViewMode::Gallery(GalleryScope::Collection(_)) => {
+                ViewMode::Gallery(GalleryScope::Collection(id))
+            }
+            _ => ViewMode::Canvas,
+        };
+        self.show(next);
     }
 
-    /// Saves what is still only in memory: the note being typed and a view that hasn't
-    /// settled. The window's close and quit hooks run it, and so does dropping the state.
+    /// Saves what is still only in memory: the note being typed, a view that hasn't settled,
+    /// and the viewer's edited fields. The window's close and quit hooks run it, and so does
+    /// dropping the state.
     /// Returns `false` if saving the active note draft failed (leaving the draft intact to retry).
     pub fn flush(&mut self) -> bool {
+        self.save_viewer_fields();
         if !self.board_loaded {
             return true;
         }
@@ -508,6 +541,30 @@ impl AppState {
 
     fn load_board(&mut self, id: CollectionId) -> Result<(), CoreError> {
         let snapshot = self.library.load_canvas(id)?;
+        self.show_board(snapshot);
+        Ok(())
+    }
+
+    /// Reads the active board again after time away from it. A board the library holds as the
+    /// scene does keeps its selection and undo history.
+    fn refresh_board(&mut self) -> Result<(), CoreError> {
+        let snapshot = self.library.load_canvas(self.active)?;
+        let unchanged = self.board_loaded
+            && snapshot.items.len() == self.scene.items().len()
+            && snapshot
+                .items
+                .iter()
+                .all(|item| self.scene.item(item.id) == Some(item));
+        if unchanged {
+            self.refs = snapshot.refs;
+            self.sync_images();
+        } else {
+            self.show_board(snapshot);
+        }
+        Ok(())
+    }
+
+    fn show_board(&mut self, snapshot: CanvasSnapshot) {
         let stored_groups: HashSet<ItemId> = snapshot
             .items
             .iter()
@@ -523,7 +580,7 @@ impl AppState {
             })
             .collect();
 
-        self.active = id;
+        self.active = snapshot.collection.id;
         self.refs = snapshot.refs;
         self.ui.editing_note = None;
         self.ui.hovered_group = None;
@@ -541,7 +598,6 @@ impl AppState {
         self.camera_due = None;
         self.board_loaded = true;
         self.sync_images();
-        Ok(())
     }
 
     /// Puts the board back to what the library holds, keeping the view. Undo history goes
@@ -680,6 +736,8 @@ impl AppState {
         let ready = self
             .decoded
             .values()
+            .chain(self.gallery.thumbnails())
+            .chain(self.viewer.image())
             .filter(|image| image.is_ready())
             .count();
         if ready != self.ready_images {
@@ -733,16 +791,27 @@ impl Drop for AppState {
 }
 
 /// Starts decoding a stored original. One past `MAX_DRAWN_SIDE` decodes scaled to fit it.
-fn decode(images: &ImageCache, record: &RefRecord) -> Image {
+pub(crate) fn decode(images: &ImageCache, record: &RefRecord) -> Image {
     let (width, height) = (record.blob.width, record.blob.height);
     if width.max(height) <= MAX_DRAWN_SIDE {
         return images.file(&record.blob_path, 0.0, 1.0);
     }
+    decode_scaled(images, record, MAX_DRAWN_SIDE as f32, 1.0)
+}
+
+/// Starts decoding a stored original scaled down to fit `size_pt` points square at `scale`
+/// pixels a point, however large the original is up to the source limits.
+pub(crate) fn decode_scaled(
+    images: &ImageCache,
+    record: &RefRecord,
+    size_pt: f32,
+    scale: f32,
+) -> Image {
     let limits = ImageLimits::new()
         .with_max_source_side(MAX_SOURCE_SIDE)
         .with_max_source_pixels(MAX_SOURCE_PIXELS)
         .with_max_source_alloc(MAX_SOURCE_ALLOC);
-    images.file_scaled_with_limits(&record.blob_path, MAX_DRAWN_SIDE as f32, 1.0, limits)
+    images.file_scaled_with_limits(&record.blob_path, size_pt, scale, limits)
 }
 
 /// Reads an image file, turning one over the library's size limit away before reading it and
