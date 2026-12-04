@@ -1,5 +1,6 @@
 //! A Model Context Protocol server over stdio: one JSON-RPC 2.0 message per line in, one
-//! response per request line out. Diagnostics go to the log writer, never to the output.
+//! response per request line out. Diagnostics go to the log writer, never to the output. A line
+//! over `MAX_LINE_BYTES` is refused without being held in memory.
 
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -23,6 +24,11 @@ const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 const RESOURCE_NOT_FOUND: i64 = -32002;
 
+/// The longest line the server reads as a message, not counting its newline.
+pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// How much of the line buffer is kept from one message to the next.
+const KEPT_LINE_BYTES: usize = 64 * 1024;
+
 /// Answers each request read from `input` until it ends. Only a failure to read input or
 /// write output stops the loop.
 pub fn serve(
@@ -33,16 +39,72 @@ pub fn serve(
 ) -> io::Result<()> {
     let mut line = Vec::new();
     loop {
+        let reply = match read_line(input, &mut line)? {
+            Line::End => return Ok(()),
+            Line::TooLong => {
+                let _ = writeln!(
+                    log,
+                    "refhaven mcp: dropped a message over {MAX_LINE_BYTES} bytes"
+                );
+                Some(failure(
+                    Value::Null,
+                    INVALID_REQUEST,
+                    format!("request exceeds maximum size of {MAX_LINE_BYTES} bytes"),
+                ))
+            }
+            Line::Read if line.iter().all(u8::is_ascii_whitespace) => None,
+            Line::Read => handle_line(library, &line, log),
+        };
         line.clear();
-        if input.read_until(b'\n', &mut line)? == 0 {
-            return Ok(());
-        }
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        if let Some(reply) = handle_line(library, &line, log) {
+        line.shrink_to(KEPT_LINE_BYTES);
+        if let Some(reply) = reply {
             writeln!(output, "{reply}")?;
             output.flush()?;
+        }
+    }
+}
+
+/// What `read_line` came to.
+enum Line {
+    /// The input ended.
+    End,
+    /// A line, now in the buffer without its newline.
+    Read,
+    /// A line over `MAX_LINE_BYTES`, read to its end and dropped.
+    TooLong,
+}
+
+/// Reads the next line into `line`, which must be empty. The buffer never grows past
+/// `MAX_LINE_BYTES`: a longer line is taken from the input a chunk at a time and not kept.
+fn read_line(input: &mut dyn BufRead, line: &mut Vec<u8>) -> io::Result<Line> {
+    let mut too_long = false;
+    loop {
+        let chunk = match input.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if chunk.is_empty() {
+            return Ok(if too_long {
+                Line::TooLong
+            } else if line.is_empty() {
+                Line::End
+            } else {
+                Line::Read
+            });
+        }
+        let newline = chunk.iter().position(|&byte| byte == b'\n');
+        let text = &chunk[..newline.unwrap_or(chunk.len())];
+        if line.len() + text.len() > MAX_LINE_BYTES {
+            too_long = true;
+            line.clear();
+        } else if !too_long {
+            line.extend_from_slice(text);
+        }
+        let used = text.len() + usize::from(newline.is_some());
+        input.consume(used);
+        if newline.is_some() {
+            return Ok(if too_long { Line::TooLong } else { Line::Read });
         }
     }
 }

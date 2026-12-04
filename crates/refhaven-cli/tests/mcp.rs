@@ -14,7 +14,7 @@ use std::time::Duration;
 use common::{
     BIN, import_counts, names, path_str, shown, write_oversized, write_png, write_pur_board,
 };
-use refhaven_cli::mcp::serve;
+use refhaven_cli::mcp::{MAX_LINE_BYTES, serve};
 use refhaven_core::Library;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -44,15 +44,14 @@ impl Server {
 
     /// Feeds raw input to the server and answers each line it wrote, parsed.
     fn send_bytes(&mut self, input: &[u8]) -> Vec<Value> {
+        self.serve(&mut Cursor::new(input))
+    }
+
+    /// Runs the server over `input` until it ends and answers each line it wrote, parsed.
+    fn serve(&mut self, input: &mut dyn BufRead) -> Vec<Value> {
         let mut output = Vec::new();
         let mut log = Vec::new();
-        serve(
-            &mut self.library,
-            &mut Cursor::new(input),
-            &mut output,
-            &mut log,
-        )
-        .unwrap();
+        serve(&mut self.library, input, &mut output, &mut log).unwrap();
         String::from_utf8(output)
             .unwrap()
             .lines()
@@ -611,6 +610,47 @@ fn malformed_messages_get_json_rpc_errors_and_the_server_keeps_going() {
     assert_eq!(server.error_code("resources/read", json!({})), -32602);
     let listed = server.result("tools/call", json!({ "name": "list_collections" }));
     assert_eq!(listed["isError"], false);
+}
+
+#[test]
+fn a_line_over_the_size_limit_is_refused_and_the_next_request_is_answered() {
+    // A ping padded with spaces to `len` bytes, which is a valid request at any length.
+    let ping = |id: u32, len: usize| {
+        let open = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"ping""#);
+        format!("{open}{}}}", " ".repeat(len - open.len() - 1))
+    };
+    let input = format!(
+        "{}\n{}\n{}\n{}",
+        ping(1, MAX_LINE_BYTES + 1),
+        ping(2, MAX_LINE_BYTES),
+        ping(3, 64),
+        ping(4, 2 * MAX_LINE_BYTES),
+    );
+
+    // The whole input in one read, then in the small reads a pipe gives.
+    for chunk in [input.len(), 4096] {
+        let mut server = Server::new();
+        let replies = server.serve(&mut BufReader::with_capacity(
+            chunk,
+            Cursor::new(input.as_bytes()),
+        ));
+        let answers: Vec<_> = replies
+            .iter()
+            .map(|reply| (reply["id"].clone(), reply["error"]["code"].clone()))
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                (Value::Null, json!(-32600)),
+                (json!(2), Value::Null),
+                (json!(3), Value::Null),
+                (Value::Null, json!(-32600)),
+            ],
+            "read {chunk} bytes at a time"
+        );
+        let refusal = replies[0]["error"]["message"].as_str().unwrap();
+        assert!(refusal.contains("maximum size"), "{refusal}");
+    }
 }
 
 #[test]
