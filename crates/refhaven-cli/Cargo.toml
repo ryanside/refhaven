@@ -1,0 +1,21 @@
+[package]
+name = "refhaven-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "refhaven"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+refhaven-core.workspace = true
+refhaven-scene.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+image.workspace = true
+tempfile.workspace = true
