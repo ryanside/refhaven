@@ -458,13 +458,27 @@ fn key_up(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
     false
 }
 
-/// Opens the system's multi-file picker and adds what it returns at the middle of the view.
+/// Opens the system's multi-file picker and adds the images it returns at the middle of the view.
 pub(crate) fn open_image_picker(tx: &mut Tx) {
+    pick_files(
+        tx,
+        "Add images",
+        "Images",
+        &["png", "jpg", "jpeg", "webp", "gif"],
+    );
+}
+
+/// Opens the picker for PureRef boards. Each one picked becomes a collection.
+pub(crate) fn open_pur_picker(tx: &mut Tx) {
+    pick_files(tx, "Import PureRef boards", "PureRef boards", &["pur"]);
+}
+
+fn pick_files(tx: &mut Tx, title: &str, kind: &str, extensions: &[&str]) {
     let options = FileDialogOptions {
-        title: "Add images".into(),
+        title: title.into(),
         ..FileDialogOptions::default()
     }
-    .filter("Images", &["png", "jpg", "jpeg", "webp", "gif"]);
+    .filter(kind, extensions);
     tx.open_files(options, |s: &mut AppState, result, tx| match result {
         Ok(Some(paths)) => {
             let at = s.view_center();

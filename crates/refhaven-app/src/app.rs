@@ -10,12 +10,13 @@ use std::sync::Arc;
 
 use refhaven_core::{
     CanvasOp, CollectionRecord, Command as LibraryCommand, CommandOutcome, CoreError, Library,
-    MAX_IMAGE_BYTES, RefRecord,
+    MAX_IMAGE_BYTES, PurImportReport, RefRecord,
 };
 use refhaven_scene::{
-    BlobHash, Camera, CanvasItem, CanvasItemKind, CollectionId, Interaction, ItemId, NoteColor,
-    PLACED_EDGE, PLACEMENT_GAP, Radians, RefId, SceneDelta, SceneInput, SceneMutation, SceneStore,
-    ScreenPt, Size, WorldPt, fit_size, place_drop_row, screen_to_world,
+    BlobHash, Camera, CanvasItem, CanvasItemKind, CollectionId, Command as SceneCommand,
+    Interaction, ItemId, NoteColor, PLACED_EDGE, PLACEMENT_GAP, Radians, RefId, SceneDelta,
+    SceneInput, SceneMutation, SceneStore, ScreenPt, Size, WorldPt, fit_size, place_drop_row,
+    screen_to_world,
 };
 use rune::{ClipboardContent, Image, ImageCache, ImageLimits, TextEdit, Waker, WindowHandle};
 
@@ -304,27 +305,58 @@ impl AppState {
             let outcome = self.save_image(image);
             imported.count(&name, outcome);
         }
-        self.place_imported(imported, at);
+        self.toast(imported.message());
+        self.place_imported(imported.saved, at);
     }
 
-    /// Imports image files at `at`, reading and saving one at a time. A file over the library's
-    /// size limit is turned away before it is read. Folders and unreadable files are skipped
-    /// like any other file that isn't an image.
+    /// Imports files at `at`, reading and saving one at a time. Images land on this board. A
+    /// file over the library's size limit is turned away before it is read, and folders and
+    /// unreadable files are skipped like any other file that isn't an image. Each PureRef board
+    /// then becomes a collection of its own, and the last one is shown.
     pub fn import_files(&mut self, paths: &[PathBuf], at: WorldPt) {
-        let mut imported = Imported::default();
-        for path in paths {
-            let name = path
-                .file_name()
-                .map_or_else(|| "Image".to_owned(), |n| n.to_string_lossy().into_owned());
-            let outcome = read_image_file(path).and_then(|bytes| {
-                self.save_image(NamedImage {
-                    name: name.clone(),
-                    bytes,
-                })
-            });
-            imported.count(&name, outcome);
+        let (boards, images): (Vec<&PathBuf>, Vec<&PathBuf>) =
+            paths.iter().partition(|path| is_pur(path));
+        let mut said = Vec::new();
+        if !images.is_empty() || boards.is_empty() {
+            let mut imported = Imported::default();
+            for path in images {
+                let name = file_name(path);
+                let outcome = read_image_file(path).and_then(|bytes| {
+                    self.save_image(NamedImage {
+                        name: name.clone(),
+                        bytes,
+                    })
+                });
+                imported.count(&name, outcome);
+            }
+            said.push(imported.message());
+            self.place_imported(imported.saved, at);
         }
-        self.place_imported(imported, at);
+        for path in boards {
+            said.push(self.import_pur(path));
+        }
+        self.toast(said.join(" · "));
+    }
+
+    /// Imports the PureRef board at `path` into a new collection and shows it whole. Returns
+    /// how that went, to say.
+    fn import_pur(&mut self, path: &Path) -> String {
+        match self.library.import_pur_file(path, None) {
+            Ok(report) => {
+                let id = report.collection.id;
+                self.collections.push(report.collection.clone());
+                self.switch_collection(id);
+                if self.active == id {
+                    self.dispatch(SceneInput::Command(SceneCommand::FitAll));
+                }
+                pur_message(&report)
+            }
+            Err(error) => {
+                let name = file_name(path);
+                eprintln!("refhaven: couldn't import {name}: {error}");
+                format!("Couldn't import {name}: {error}")
+            }
+        }
     }
 
     fn save_image(&mut self, image: NamedImage) -> Result<RefRecord, CoreError> {
@@ -341,11 +373,8 @@ impl AppState {
         Ok(record)
     }
 
-    /// Lays the images an import saved in a row centered on `at`, as one undoable edit, and
-    /// says how the import went.
-    fn place_imported(&mut self, imported: Imported, at: WorldPt) {
-        self.toast(imported.message());
-        let saved = imported.saved;
+    /// Lays the images an import saved in a row centered on `at`, as one undoable edit.
+    fn place_imported(&mut self, saved: Vec<RefRecord>, at: WorldPt) {
         if saved.is_empty() {
             return;
         }
@@ -443,7 +472,7 @@ impl AppState {
         }
         self.sync_note_draft();
         let mut next = self.scene.clone();
-        let output = next.handle(SceneInput::Command(refhaven_scene::Command::CommitNote));
+        let output = next.handle(SceneInput::Command(SceneCommand::CommitNote));
         if !output.delta.is_empty() {
             let ops = self.canvas_ops_from_delta(output.delta);
             if let Err(error) = self.library.apply(LibraryCommand::ApplyCanvas {
@@ -740,6 +769,47 @@ fn read_image_file(path: &Path) -> Result<Vec<u8>, CoreError> {
     Ok(bytes)
 }
 
+/// Whether a file is a PureRef board, going by its name.
+fn is_pur(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pur"))
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(|| "Image".to_owned(), |n| n.to_string_lossy().into_owned())
+}
+
+/// `n` of a thing, as "1 image" or "3 images".
+fn counted(n: usize, thing: &str) -> String {
+    format!("{n} {thing}{}", if n == 1 { "" } else { "s" })
+}
+
+/// How a PureRef import went, in a line.
+fn pur_message(report: &PurImportReport) -> String {
+    let made: Vec<String> = [(report.images, "image"), (report.notes, "note")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, thing)| counted(n, thing))
+        .collect();
+    let made = if made.is_empty() {
+        "nothing".to_owned()
+    } else {
+        made.join(" and ")
+    };
+    let mut parts = Vec::new();
+    if report.used_fallback {
+        parts.push(format!("Recovered {made} from PureRef"));
+        parts.push("its layout couldn't be read".to_owned());
+    } else {
+        parts.push(format!("Imported {made} from PureRef"));
+    }
+    if report.skipped > 0 {
+        parts.push(format!("skipped {}", counted(report.skipped, "item")));
+    }
+    parts.join(" · ")
+}
+
 /// What an import saved, and how many files it turned away and why.
 #[derive(Default)]
 struct Imported {
@@ -763,25 +833,20 @@ impl Imported {
     }
 
     fn message(&self) -> String {
-        let plural = |n: usize| if n == 1 { "" } else { "s" };
         let added = self.saved.len();
         if added == 0 && self.too_large == 0 {
             return "Nothing added: no images there".to_owned();
         }
         let mut parts = vec![match added {
             0 => "Nothing added".to_owned(),
-            n => format!("Added {n} image{}", plural(n)),
+            n => format!("Added {}", counted(n, "image")),
         }];
         if self.too_large > 0 {
             let limit_mb = MAX_IMAGE_BYTES / (1024 * 1024);
             parts.push(format!("{} over the {limit_mb} MB limit", self.too_large));
         }
         if self.other > 0 {
-            parts.push(format!(
-                "skipped {} other file{}",
-                self.other,
-                plural(self.other)
-            ));
+            parts.push(format!("skipped {}", counted(self.other, "other file")));
         }
         parts.join(" · ")
     }

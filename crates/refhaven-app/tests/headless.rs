@@ -23,6 +23,9 @@ use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
 use rune::{Env, Key, KeyEvent, Mods, Runtime, WheelEvent};
 use tempfile::TempDir;
 
+#[path = "support/pur.rs"]
+mod pur;
+
 const VIEWPORT: (f32, f32) = (1200.0, 800.0);
 const SCALE: f32 = 2.0;
 const FRAME: f64 = 1.0 / 60.0;
@@ -1916,4 +1919,148 @@ fn turned_flipped_gray_cropped_and_faded_images_each_paint_true() {
         QUARTERS.map(|color| mix(BACKDROP, color, 0.5)),
         "faded",
     );
+}
+
+/// A PureRef board of four flat pictures in a grid, named so that they sort in `QUARTERS`' order,
+/// over a sand text.
+fn pur_board() -> Vec<u8> {
+    let names = ["1 red", "2 blue", "3 green", "4 yellow"];
+    let pictures: Vec<pur::Picture> = QUARTERS
+        .iter()
+        .zip(names)
+        .enumerate()
+        .map(|(cell, (color, name))| pur::Picture {
+            name,
+            bytes: flat_png(*color, 200, 150),
+            size: (200.0, 150.0),
+            center: ((cell % 2) as f64 * 240.0, (cell / 2) as f64 * 190.0),
+        })
+        .collect();
+    let text = pur::Text {
+        text: "Palette",
+        top_left: (-100.0, 300.0),
+        scale: 4.0,
+        background: SAND,
+    };
+    pur::board(&pictures, &[text])
+}
+
+#[test]
+fn a_dropped_pur_board_opens_as_a_collection_of_its_own() {
+    let (dir, inbox) = library_with_references(1);
+    let mut rt = open_app(dir.path());
+    let inbox_before = scene_items(&rt);
+    click_key(&mut rt, "collections");
+    assert!(
+        rt.find("import-pur").is_some(),
+        "the collections menu offers the import too"
+    );
+    key(&mut rt, Key::Escape, Mods::default());
+
+    let downloads = TempDir::new().expect("temp dir");
+    let board = downloads.path().join("Moodboard.pur");
+    std::fs::write(&board, pur_board()).expect("write board");
+
+    rt.drop_files(vec![board], Some((600.0, 400.0)));
+    frames(&mut rt, 2);
+    settle_images(&mut rt);
+
+    assert_eq!(toast_text(&rt), "Imported 4 images and 1 note from PureRef");
+    let names: Vec<&str> = rt
+        .state
+        .collections()
+        .iter()
+        .map(|collection| collection.name.as_str())
+        .collect();
+    assert_eq!(names.len(), 2);
+    assert_eq!(
+        names[1], "Moodboard",
+        "the collection takes the file's name"
+    );
+    let moodboard = rt.state.active_collection();
+    assert_eq!(rt.state.collections()[1].id, moodboard, "and is shown");
+    assert_eq!(sorted(stored(dir.path(), moodboard)), scene_items(&rt));
+    assert_eq!(
+        sorted(stored(dir.path(), inbox)),
+        inbox_before,
+        "the board that was open is untouched"
+    );
+
+    let images = images_by_name(&rt);
+    let items = scene_items(&rt);
+    let [note] = notes(&items)[..] else {
+        panic!("one note, in {items:?}");
+    };
+    assert_eq!(
+        note.kind,
+        CanvasItemKind::Note {
+            text: "Palette".into(),
+            color: NoteColor::Sand,
+        }
+    );
+    assert_eq!(images.len(), 4);
+    let first = &images[0].1;
+    for (cell, (_, image)) in images.iter().enumerate() {
+        assert!((image.width - 200.0).abs() < 1e-6 && (image.height - 150.0).abs() < 1e-6);
+        let from_first = WorldPt::new(
+            first.center.x + (cell % 2) as f64 * 240.0,
+            first.center.y + (cell / 2) as f64 * 190.0,
+        );
+        assert_close(image.center, from_first, "the grid PureRef laid out");
+    }
+
+    let shot = Shot::take(&mut rt, "canvas_pur_import.png");
+    let middles = images
+        .iter()
+        .map(|(_, image)| image)
+        .chain([note])
+        .map(|item| {
+            let at = on_screen(&rt, item.center);
+            let (w, h) = (VIEWPORT.0, VIEWPORT.1);
+            assert!(
+                at.x > 0.0 && at.y > 0.0 && at.x < w && at.y < h,
+                "the board is fitted to the view"
+            );
+            shot.at(at)
+        })
+        .collect::<Vec<_>>();
+    let [red, blue, green, yellow] = QUARTERS;
+    assert_colors(
+        <[[u8; 3]; 5]>::try_from(middles).expect("five items"),
+        [red, blue, green, yellow, SAND],
+        "every image and the note paint",
+    );
+
+    // Dropped with an image, a board still opens, and the image lands where it was dropped.
+    let loose = downloads.path().join(reference_name(2));
+    std::fs::write(&loose, reference_bytes(2)).expect("write image");
+    let second = downloads.path().join("Second.PUR");
+    std::fs::write(&second, pur_board()).expect("write board");
+    rt.drop_files(vec![second, loose], Some((600.0, 400.0)));
+    frames(&mut rt, 2);
+    settle_images(&mut rt);
+    assert_eq!(
+        toast_text(&rt),
+        "Added 1 image · Imported 4 images and 1 note from PureRef"
+    );
+    assert_eq!(rt.state.active_collection_name(), "Second");
+    assert_eq!(scene_items(&rt).len(), 5);
+    assert_eq!(
+        stored(dir.path(), moodboard).len(),
+        6,
+        "the image joined the board it was dropped on"
+    );
+
+    // A file that isn't a board says so and opens nothing.
+    let broken = downloads.path().join("Broken.pur");
+    std::fs::write(&broken, b"not a board").expect("write file");
+    rt.drop_files(vec![broken], Some((600.0, 400.0)));
+    frames(&mut rt, 2);
+    assert!(
+        toast_text(&rt).starts_with("Couldn't import Broken.pur: "),
+        "got {:?}",
+        toast_text(&rt)
+    );
+    assert_eq!(rt.state.active_collection_name(), "Second");
+    assert_eq!(rt.state.collections().len(), 3);
 }
