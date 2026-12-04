@@ -11,8 +11,8 @@ use refhaven_scene::{
     hit_test, screen_to_world, uncropped_world_box, world_to_screen,
 };
 use rune::{
-    Color, Cursor, Drag, El, FileDialogOptions, Image, Key, KeyEvent, MagnifyEvent, Mods, Phase,
-    PointerEvent, TextStyle, Tx, WheelEvent, el, text, text_input,
+    Anim, Color, Cursor, Drag, El, FileDialogOptions, Image, Key, KeyEvent, MagnifyEvent, Mods,
+    Phase, PointerEvent, TextStyle, Tx, WheelEvent, el, text, text_input,
 };
 
 use crate::app::AppState;
@@ -99,7 +99,8 @@ fn item_el(s: &AppState, item: &CanvasItem, camera: Camera) -> El {
     }
 }
 
-/// The card that stands in for an image with no pixels to show. The quad pass draws the rest.
+/// The card that stands in for an image with no pixels to show. The quad pass draws the rest,
+/// and the card goes the moment it does.
 fn placeholder(base: El, image: Option<&Image>, w: f32, h: f32) -> El {
     let label = match image {
         Some(image) if image.is_not_found() => "Missing image",
@@ -107,6 +108,7 @@ fn placeholder(base: El, image: Option<&Image>, w: f32, h: f32) -> El {
         _ => "Loading",
     };
     let card = base
+        .transition_motion(Anim::INSTANT, Anim::INSTANT)
         .fill(theme::card())
         .border(1.0, theme::card_border())
         .radius(4.0)

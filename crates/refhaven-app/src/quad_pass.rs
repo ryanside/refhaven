@@ -19,7 +19,7 @@ use refhaven_scene::{
 use rune::color::{srgb_decode, srgb_encode};
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::render::EffectSite;
-use rune::{El, Image, wgpu};
+use rune::{Anim, El, Image, wgpu};
 
 use crate::app::AppState;
 
@@ -54,13 +54,15 @@ pub(crate) fn layers<'a>(s: &AppState, visible: &[&'a CanvasItem]) -> Vec<Layer<
 }
 
 /// The effect slot for the images in `run`, over the whole canvas. `layer` is its place among the
-/// canvas's layers.
+/// canvas's layers. Runs join and split as images decode, so a slot comes and goes at once: one
+/// that faded would dim images already on screen.
 pub(crate) fn slot(layer: usize, run: Range<usize>) -> El {
     rune::effect(SLOT)
         .key(format!("images-{layer}"))
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
+        .transition_motion(Anim::INSTANT, Anim::INSTANT)
         .effect_data([run.start as f32, run.len() as f32, 0.0, 0.0])
 }
 
