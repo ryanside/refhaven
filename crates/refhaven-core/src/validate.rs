@@ -1,5 +1,5 @@
 use refhaven_scene::order::is_valid_key;
-use refhaven_scene::{Camera, CanvasItem, CanvasItemKind};
+use refhaven_scene::{Camera, CanvasItem, CanvasItemKind, NormalizedRect};
 
 use crate::CoreError;
 use crate::error::invalid;
@@ -83,10 +83,18 @@ pub(crate) fn canvas_item(item: &CanvasItem) -> Result<(), CoreError> {
     if !is_valid_key(&item.z) {
         return Err(invalid("z", "must be a fractional index key"));
     }
-    if let CanvasItemKind::Image { opacity, .. } = item.kind
-        && !(0.0..=1.0).contains(&opacity)
-    {
-        return Err(invalid("opacity", "must be between 0 and 1"));
+    if let CanvasItemKind::Image { opacity, crop, .. } = item.kind {
+        if !(0.0..=1.0).contains(&opacity) {
+            return Err(invalid("opacity", "must be between 0 and 1"));
+        }
+        if let Some(crop) = crop
+            && NormalizedRect::new(crop.x, crop.y, crop.w, crop.h).is_err()
+        {
+            return Err(invalid(
+                "crop",
+                "must be a finite rectangle inside the image",
+            ));
+        }
     }
     Ok(())
 }

@@ -540,6 +540,44 @@ fn a_failed_canvas_batch_changes_nothing() {
 }
 
 #[test]
+fn invalid_crops_are_rejected_and_the_board_stays_readable() {
+    let (_dir, mut library) = open();
+    let board = create_collection(&mut library, "Board");
+    let (photo, _) = save_image(&mut library, png(13), "photo");
+    let kept = image_item(photo.id, 0.0, "a0");
+    apply_canvas(&mut library, board, vec![CanvasOp::Upsert(kept.clone())]);
+    let ops_before = op_count(&library);
+
+    let rect = |x, y, w, h| NormalizedRect { x, y, w, h };
+    for crop in [
+        rect(f32::NAN, 0.0, 0.5, 0.5),
+        rect(0.0, 0.0, f32::INFINITY, 0.5),
+        rect(-0.1, 0.0, 0.5, 0.5),
+        rect(0.0, 0.0, 0.0, 0.5),
+        rect(0.6, 0.0, 0.5, 0.5),
+        rect(0.0, 0.7, 0.5, 0.5),
+    ] {
+        let mut item = image_item(photo.id, 400.0, "a1");
+        if let CanvasItemKind::Image { crop: slot, .. } = &mut item.kind {
+            *slot = Some(crop);
+        }
+        let result = library.apply(Command::ApplyCanvas {
+            collection_id: board,
+            ops: vec![CanvasOp::Upsert(item)],
+        });
+        assert!(
+            matches!(result, Err(CoreError::InvalidField { field: "crop", .. })),
+            "{crop:?} gave {result:?}"
+        );
+        assert_eq!(
+            library.load_canvas(board).unwrap().items,
+            vec![kept.clone()]
+        );
+    }
+    assert_eq!(op_count(&library), ops_before);
+}
+
+#[test]
 fn saving_into_a_collection_places_the_image_beside_the_board() {
     let (_dir, mut library) = open();
     let board = create_collection(&mut library, "Board");
