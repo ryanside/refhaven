@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use refhaven_scene::hit::frame_handles;
 use refhaven_scene::interaction::NOTE_SIZE_PX;
 use refhaven_scene::{
-    Camera, CanvasItem, CanvasItemKind, Command, FrameHandle, Interaction, ItemId, Modifiers,
-    NoteColor, PointerButton, ResizeHandle, SceneInput, ScreenPt, WorldPt, hit_test,
-    screen_to_world, world_to_screen,
+    Camera, CanvasItem, CanvasItemKind, Command, FlipAxis, FrameHandle, Interaction, ItemId,
+    Modifiers, NoteColor, Obb, PointerButton, ResizeHandle, SceneInput, ScreenPt, WorldPt,
+    hit_test, screen_to_world, uncropped_world_box, world_to_screen,
 };
 use rune::{
     Color, Cursor, Drag, El, FileDialogOptions, Image, Key, KeyEvent, MagnifyEvent, Mods, Phase,
@@ -203,14 +203,22 @@ fn group_frames(s: &AppState, camera: Camera) -> Vec<El> {
 }
 
 /// The selection's outline, resize handles and rotate handle, drawn at a constant screen size.
+/// While an image is cropped, its crop's frame instead.
 fn selection_chrome(s: &AppState, camera: Camera) -> Vec<El> {
     let scene = s.scene();
+    match scene.interaction() {
+        Interaction::EditingNote { .. } => return Vec::new(),
+        Interaction::Cropping { id, .. } => {
+            return scene
+                .item(*id)
+                .map(|image| crop_chrome(image, camera))
+                .unwrap_or_default();
+        }
+        _ => {}
+    }
     let Some(frame) = scene.selection_frame() else {
         return Vec::new();
     };
-    if matches!(scene.interaction(), Interaction::EditingNote { .. }) {
-        return Vec::new();
-    }
     let mut chrome = Vec::new();
     if scene.selection().len() > 1 {
         for item in scene.selection().iter().filter_map(|id| scene.item(*id)) {
@@ -223,34 +231,59 @@ fn selection_chrome(s: &AppState, camera: Camera) -> Vec<El> {
             );
         }
     }
-    let (left, top, w, h) = screen_box(frame.center, frame.width, frame.height, camera);
-    chrome.push(
-        el().key("selection-frame")
-            .absolute(left, top)
-            .size(w, h)
-            .rotate(frame.rotation.0 as f32)
-            .border(1.5, theme::accent()),
+    chrome.push(outline("selection-frame", frame, 0.0, camera).border(1.5, theme::accent()));
+    chrome.extend(
+        frame_handles(frame, camera)
+            .map(|(handle, at)| handle_el("handle", handle, at, theme::accent())),
     );
-    for (handle, at) in frame_handles(frame, camera) {
-        let (size, radius, key) = match handle {
-            FrameHandle::Resize(r) => (HANDLE_PX, 2.0, format!("handle-{r:?}").to_lowercase()),
-            FrameHandle::Rotate => (
-                ROTATE_HANDLE_PX,
-                ROTATE_HANDLE_PX / 2.0,
-                "handle-rotate".to_owned(),
-            ),
-        };
-        chrome.push(
-            el().key(key)
-                .absolute(at.x - size / 2.0, at.y - size / 2.0)
-                .size(size, size)
-                .radius(radius)
-                .fill(Color::WHITE)
-                .border(1.5, theme::accent())
-                .cursor(handle_cursor(handle)),
-        );
-    }
     chrome
+}
+
+/// What frames an image while it is cropped: a faint outline of the whole image, the crop's
+/// border, and the eight handles that move the crop's edges.
+fn crop_chrome(image: &CanvasItem, camera: Camera) -> Vec<El> {
+    let frame = image.obb();
+    let mut chrome = Vec::new();
+    if let Some(whole) = uncropped_world_box(image) {
+        chrome.push(outline("crop-ghost", whole, 0.0, camera).border(1.0, Color::WHITE.alpha(0.3)));
+    }
+    // A dark line outside the light one keeps the border visible on any picture.
+    chrome.push(outline("crop-edge", frame, 1.0, camera).border(1.0, Color::BLACK.alpha(0.55)));
+    chrome.push(outline("crop-frame", frame, 0.0, camera).border(1.5, Color::WHITE));
+    chrome.extend(
+        frame_handles(frame, camera)
+            .filter(|(handle, _)| matches!(handle, FrameHandle::Resize(_)))
+            .map(|(handle, at)| handle_el("crop-handle", handle, at, Color::BLACK.alpha(0.7))),
+    );
+    chrome
+}
+
+/// An unfilled box over `frame`, `outset` pixels outside it.
+fn outline(key: &'static str, frame: Obb, outset: f32, camera: Camera) -> El {
+    let (left, top, w, h) = screen_box(frame.center, frame.width, frame.height, camera);
+    el().key(key)
+        .absolute(left - outset, top - outset)
+        .size(w + outset * 2.0, h + outset * 2.0)
+        .rotate(frame.rotation.0 as f32)
+}
+
+/// A handle centered on `at`, keyed `group` and its own name.
+fn handle_el(group: &str, handle: FrameHandle, at: ScreenPt, edge: Color) -> El {
+    let (size, radius, name) = match handle {
+        FrameHandle::Resize(resize) => (HANDLE_PX, 2.0, format!("{resize:?}").to_lowercase()),
+        FrameHandle::Rotate => (
+            ROTATE_HANDLE_PX,
+            ROTATE_HANDLE_PX / 2.0,
+            "rotate".to_owned(),
+        ),
+    };
+    el().key(format!("{group}-{name}"))
+        .absolute(at.x - size / 2.0, at.y - size / 2.0)
+        .size(size, size)
+        .radius(radius)
+        .fill(Color::WHITE)
+        .border(1.5, edge)
+        .cursor(handle_cursor(handle))
 }
 
 fn handle_cursor(handle: FrameHandle) -> Cursor {
@@ -304,6 +337,15 @@ pub(crate) fn send(s: &mut AppState, input: SceneInput, tx: &mut Tx) {
 
 pub(crate) fn command(s: &mut AppState, command: Command, tx: &mut Tx) {
     send(s, SceneInput::Command(command), tx);
+}
+
+/// Shows the selected images whole again. One being cropped stays in crop mode, to crop afresh.
+pub(crate) fn reset_crop(s: &mut AppState, tx: &mut Tx) {
+    let cropping = matches!(s.scene().interaction(), Interaction::Cropping { .. });
+    command(s, Command::ResetCrop, tx);
+    if cropping {
+        command(s, Command::EnterCrop, tx);
+    }
 }
 
 fn modifiers(mods: Mods, space: bool) -> Modifiers {
@@ -462,6 +504,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn plain_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let cropping = matches!(s.scene().interaction(), Interaction::Cropping { .. });
     match &ev.key {
         Key::Escape => {
             s.ui.space_held = false;
@@ -472,16 +515,31 @@ fn plain_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 command(s, Command::Cancel, tx);
             }
         }
+        Key::Enter if cropping => command(s, Command::CommitCrop, tx),
         Key::Delete | Key::Backspace => command(s, Command::Delete, tx),
-        Key::Text(t) => match t.to_lowercase().as_str() {
+        Key::Text(typed) => match shortcut_key(ev, typed, tx).as_str() {
             " " => s.ui.space_held = true,
             "]" => command(s, Command::BringToFront, tx),
             "[" => command(s, Command::SendToBack, tx),
             "n" => command(s, Command::AddNote(NoteColor::Sand), tx),
             "f" => command(s, Command::FitAll, tx),
+            "h" => command(s, Command::Flip(FlipAxis::Horizontal), tx),
+            "v" => command(s, Command::Flip(FlipAxis::Vertical), tx),
+            "g" if ev.mods.alt => command(s, Command::ToggleGrayscale, tx),
+            "c" if ev.mods.shift => reset_crop(s, tx),
+            "c" => command(s, Command::EnterCrop, tx),
             _ => return false,
         },
         _ => return false,
     }
     true
+}
+
+/// The key a shortcut is named by. ⌥ changes what a key types, as ⌥G types © on a Mac, so with
+/// it held this is what the key types alone.
+fn shortcut_key(ev: &KeyEvent, typed: &str, tx: &Tx) -> String {
+    match tx.key_base() {
+        Some(base) if ev.mods.alt => base.to_string(),
+        _ => typed.to_lowercase(),
+    }
 }

@@ -548,6 +548,13 @@ pub struct QuadCompositor {
     drew: bool,
 }
 
+impl QuadCompositor {
+    /// How many blobs have a texture on the GPU.
+    pub fn textures(&self) -> usize {
+        self.gpu.as_ref().map_or(0, |gpu| gpu.textures.len())
+    }
+}
+
 impl Compositor<AppState> for QuadCompositor {
     fn features(&self) -> wgpu::Features {
         wgpu::Features::IMMEDIATES
