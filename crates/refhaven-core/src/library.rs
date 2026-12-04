@@ -25,6 +25,13 @@ pub struct Library {
     data_dir: PathBuf,
     conn: Connection,
     blobs: BlobStore,
+    pending_orphan_blobs: Vec<BlobHash>,
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        self.drain_pending_orphan_blobs();
+    }
 }
 
 impl Library {
@@ -38,6 +45,7 @@ impl Library {
             data_dir,
             conn,
             blobs,
+            pending_orphan_blobs: Vec::new(),
         };
         library.ensure_default_collection()?;
         Ok(library)
@@ -137,7 +145,10 @@ impl Library {
         let new_blobs = execution.new_blobs.into_inner();
         let outcome = match written {
             Ok(value) => match tx.commit() {
-                Ok(()) => return Ok(value),
+                Ok(()) => {
+                    self.drain_pending_orphan_blobs();
+                    return Ok(value);
+                }
                 Err(error) => Err(CoreError::from(error)),
             },
             Err(error) => {
@@ -150,7 +161,32 @@ impl Library {
     }
 
     fn discard_unreferenced_blobs(&mut self, hashes: Vec<BlobHash>) {
-        if hashes.is_empty() {
+        for hash in hashes {
+            if !self.pending_orphan_blobs.contains(&hash) {
+                self.pending_orphan_blobs.push(hash);
+            }
+        }
+        self.drain_pending_orphan_blobs();
+    }
+
+    fn drain_pending_orphan_blobs(&mut self) {
+        self.drain_pending_orphan_blobs_with(|tx, hash| {
+            Ok(tx
+                .query_row(
+                    "SELECT 1 FROM blobs WHERE hash = ?1",
+                    [hash.to_hex()],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some())
+        });
+    }
+
+    fn drain_pending_orphan_blobs_with(
+        &mut self,
+        mut exists: impl FnMut(&Connection, BlobHash) -> Result<bool, rusqlite::Error>,
+    ) {
+        if self.pending_orphan_blobs.is_empty() {
             return;
         }
         if !self.conn.is_autocommit() {
@@ -162,20 +198,32 @@ impl Library {
         else {
             return;
         };
-        for hash in hashes {
-            let unreferenced = matches!(
-                tx.query_row(
-                    "SELECT 1 FROM blobs WHERE hash = ?1",
-                    [hash.to_hex()],
-                    |_| Ok(()),
-                )
-                .optional(),
-                Ok(None)
-            );
-            if unreferenced {
-                self.blobs.discard(hash);
+        let mut remaining = Vec::new();
+        let mut iter = std::mem::take(&mut self.pending_orphan_blobs).into_iter();
+        while let Some(hash) = iter.next() {
+            if tx.is_autocommit() {
+                remaining.push(hash);
+                remaining.extend(iter);
+                break;
+            }
+            match exists(&tx, hash) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if tx.is_autocommit() {
+                        remaining.push(hash);
+                        remaining.extend(iter);
+                        break;
+                    }
+                    self.blobs.discard(hash);
+                }
+                Err(_) => {
+                    remaining.push(hash);
+                    remaining.extend(iter);
+                    break;
+                }
             }
         }
+        self.pending_orphan_blobs = remaining;
     }
 
     pub fn list_collections(&self) -> Result<Vec<CollectionRecord>, CoreError> {
@@ -388,5 +436,123 @@ mod tests {
             "cleanup must not delete a blob that another writer committed"
         );
         assert_eq!(second.read_blob(hash).expect("blob readable"), bytes);
+    }
+
+    #[test]
+    fn cleanup_aborts_loop_when_lookup_errors_or_loses_write_lock() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut library = Library::open(dir.path()).expect("open library");
+
+        let bytes1 = png_bytes([10, 20, 30]);
+        let bytes2 = png_bytes([40, 50, 60]);
+        let img1 = crate::blob::Image::inspect(&bytes1).expect("inspect 1");
+        let img2 = crate::blob::Image::inspect(&bytes2).expect("inspect 2");
+        let h1 = img1.info().hash;
+        let h2 = img2.info().hash;
+        assert!(library.blobs.put(&img1).expect("put 1"));
+        assert!(library.blobs.put(&img2).expect("put 2"));
+
+        // Case 1: lookup hits an error that also rolls back the cleanup transaction.
+        // The loop must stop immediately without inspecting h2 or deleting either file.
+        library.pending_orphan_blobs = vec![h1, h2];
+        let mut seen = Vec::new();
+        library.drain_pending_orphan_blobs_with(|tx, hash| {
+            seen.push(hash);
+            let _ = tx.execute_batch("ROLLBACK");
+            Err(rusqlite::Error::InvalidQuery)
+        });
+        assert_eq!(seen, vec![h1], "must stop on first lookup error");
+        assert_eq!(library.pending_orphan_blobs, vec![h1, h2]);
+        assert!(library.blob_path(h1).exists());
+        assert!(library.blob_path(h2).exists());
+
+        // Case 2: even if a lookup returns Ok(false) after the transaction rolled back,
+        // the autocommit guard must refuse to delete and keep remaining hashes queued.
+        seen.clear();
+        library.drain_pending_orphan_blobs_with(|tx, hash| {
+            seen.push(hash);
+            let _ = tx.execute_batch("ROLLBACK");
+            Ok(false)
+        });
+        assert_eq!(seen, vec![h1], "must stop when write lock is lost");
+        assert_eq!(library.pending_orphan_blobs, vec![h1, h2]);
+        assert!(library.blob_path(h1).exists());
+        assert!(library.blob_path(h2).exists());
+
+        // Once healthy, draining removes both unreferenced files under the write lock.
+        library.drain_pending_orphan_blobs();
+        assert!(library.pending_orphan_blobs.is_empty());
+        assert!(!library.blob_path(h1).exists());
+        assert!(!library.blob_path(h2).exists());
+    }
+
+    #[test]
+    fn skipped_orphan_blobs_are_retried_after_lock_clears() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut first = Library::open(dir.path()).expect("open first");
+        let second = Library::open(dir.path()).expect("open second");
+        first
+            .conn
+            .busy_timeout(std::time::Duration::from_millis(20))
+            .expect("short busy timeout");
+
+        let bytes = png_bytes([180, 90, 20]);
+        let img = crate::blob::Image::inspect(&bytes).expect("inspect");
+        let hash = img.info().hash;
+        assert!(first.blobs.put(&img).expect("put orphan"));
+
+        // Competing writer holds the write lock past first's busy timeout.
+        second
+            .conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("second holds write lock");
+        first.discard_unreferenced_blobs(vec![hash]);
+        assert!(
+            first.blob_path(hash).exists(),
+            "orphan stays on disk while another writer holds the lock"
+        );
+        assert_eq!(
+            first.pending_orphan_blobs,
+            vec![hash],
+            "skipped hash remains queued for retry"
+        );
+
+        // Once the lock clears, the next write retries cleanup and removes the orphan.
+        second
+            .conn
+            .execute_batch("ROLLBACK")
+            .expect("second releases write lock");
+        first
+            .apply(Command::CreateCollection {
+                name: "After lock".to_owned(),
+            })
+            .expect("next write succeeds");
+        assert!(first.pending_orphan_blobs.is_empty());
+        assert!(
+            !first.blob_path(hash).exists(),
+            "queued orphan is removed once the write lock clears"
+        );
+
+        // Also verify Drop drains any orphan still queued when the Library closes.
+        let bytes2 = png_bytes([90, 180, 20]);
+        let img2 = crate::blob::Image::inspect(&bytes2).expect("inspect 2");
+        let hash2 = img2.info().hash;
+        assert!(first.blobs.put(&img2).expect("put orphan 2"));
+        second
+            .conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("second holds lock again");
+        first.discard_unreferenced_blobs(vec![hash2]);
+        assert!(first.blob_path(hash2).exists());
+        second
+            .conn
+            .execute_batch("ROLLBACK")
+            .expect("second releases lock again");
+        let orphan_path = first.blob_path(hash2);
+        drop(first);
+        assert!(
+            !orphan_path.exists(),
+            "dropping Library retries pending orphan cleanup"
+        );
     }
 }
