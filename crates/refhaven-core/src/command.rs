@@ -234,13 +234,26 @@ impl Execution<'_> {
         collection_id: Option<CollectionId>,
     ) -> Result<(CommandOutcome, Op), CoreError> {
         let image = Image::inspect(bytes)?;
+        self.save_inspected(RefId::new(), &image, name, note, source_url, collection_id)
+    }
+
+    /// Saves an image that already passed inspection as the new ref `ref_id`.
+    pub(crate) fn save_inspected(
+        &self,
+        ref_id: RefId,
+        image: &Image<'_>,
+        name: &str,
+        note: Option<String>,
+        source_url: Option<&str>,
+        collection_id: Option<CollectionId>,
+    ) -> Result<(CommandOutcome, Op), CoreError> {
         let name = validate::name("name", name)?;
         let note = validate::note(note);
         let source_url = validate::source_url(source_url)?;
         if let Some(collection_id) = collection_id {
             self.touch_collection(collection_id)?;
         }
-        self.blobs.put(&image)?;
+        self.blobs.put(image)?;
         let blob = image.info();
         let inserted = self.tx.execute(
             "INSERT INTO blobs (hash, mime, byte_size, width, height, created_at_ms)
@@ -254,7 +267,6 @@ impl Execution<'_> {
                 self.now
             ],
         )?;
-        let ref_id = RefId::new();
         self.tx.execute(
             "INSERT INTO refs (id, blob_hash, name, note, source_url, created_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",

@@ -70,16 +70,26 @@ impl Library {
         &mut self,
         run: impl FnOnce(&Execution<'_>) -> Result<(T, Op), CoreError>,
     ) -> Result<T, CoreError> {
+        self.transact_ops(|execution| run(execution).map(|(value, op)| (value, vec![op])))
+    }
+
+    /// Runs one write in a transaction and logs its ops in order, or changes nothing.
+    pub(crate) fn transact_ops<T>(
+        &mut self,
+        run: impl FnOnce(&Execution<'_>) -> Result<(T, Vec<Op>), CoreError>,
+    ) -> Result<T, CoreError> {
         let now = now_ms();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (value, op) = run(&Execution {
+        let (value, ops) = run(&Execution {
             tx: &tx,
             blobs: &self.blobs,
             now,
         })?;
-        oplog::append(&tx, &op, now)?;
+        for op in &ops {
+            oplog::append(&tx, op, now)?;
+        }
         tx.commit()?;
         Ok(value)
     }
